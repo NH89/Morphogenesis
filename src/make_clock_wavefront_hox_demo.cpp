@@ -13,16 +13,36 @@ typedef	unsigned int		uint;
 
 
 int main ( int argc, const char** argv ){
+	if ( argc != 2 ) {
+		printf ( "usage: make_clock_wavefront_hox_demo <model_folder>\n"
+		         "  <model_folder> must contain SimParams.txt and genome.csv (and optionally SpecificationFile.txt).\n" );
+		return 0;
+	}
 	char folder[256];
-	sprintf( folder, "%s", argv[1] );
+	snprintf( folder, sizeof(folder), "%s", argv[1] );
 
 	uint debug 				= 2;  // same values as in load_sim and in specification_file.txt .
     FluidSystem fluid;
     fluid.Initialize();
+    fluid.SetDebug(debug);
 
+	std::filesystem::path spec_path = std::filesystem::path(folder) / "SpecificationFile.txt";
+	if ( std::filesystem::exists(spec_path) ) {
+		fluid.ReadSpecificationFile( folder );
+	}
 	fluid.ReadGenome(		folder);
 	fluid.ReadSimParams(	folder);
 
+	if ( fluid.launchParams.num_particles == 0 ) {
+		Vector3DF init_min = fluid.GetVec(PINITMIN);
+		Vector3DF init_max = fluid.GetVec(PINITMAX);
+		Vector3DF init_vol = init_max - init_min;
+		int est_particles = (init_vol.x > 0 && init_vol.y > 0 && init_vol.z > 0)
+		                    ? (8 * int(init_vol.x * init_vol.y * init_vol.z))
+		                    : 4000;
+		fluid.launchParams.num_particles = std::max(est_particles, 4000);
+	}
+	fluid.SetupSimulation( GPU_OFF, CPU_YES );
 	fluid.SetupAddVolume_clock_wavefront_hox();
 /*
     fluid.launchParams.num_particles    = num_particles;    // Write default values to fluid.launchParams...
@@ -58,10 +78,9 @@ if (m_FParams.debug>1)std::cout << "\n SetupAddVolumeMorphogenesis2 \t" << std::
 
 	Vector3DF 	min			= m_Vec[PINITMIN];
 	Vector3DF 	max			= m_Vec[PINITMAX];//{5,3,22};									// (x,y,z)
-	float		spacing		= spacing;
+	float		spacing		= (m_Param[PSPACING] > 0.0f) ? m_Param[PSPACING] : 1.0f;
 	float		offs		= 0.1f;
 
-    Vector3DF 	pos;
     float 		dx, dy, dz;
     int 		cntx, cntz, p, c2;
     cntx 	=	(int) ceil( (max.x-min.x-offs) / spacing );
@@ -75,7 +94,7 @@ if (m_FParams.debug>1)std::cout << "\n SetupAddVolumeMorphogenesis2 \t" << std::
     Vector3DF	rnd;
     c2		=	cnt/2;
     Vector3DF 	Pos, Vel;
-    uint		Age, Clr, Particle_ID, Mass_Radius, NerveIdx;
+    uint		Age, Clr, Particle_ID, Mass_Radius, NerveIdx = UINT_MAX;
     uint		ElastIdxU[BOND_DATA];
     float		ElastIdxF[BOND_DATA];
     uint		Particle_Idx[BONDS_PER_PARTICLE*2];						// FPARTICLE_IDX : other particles with incoming bonds attaching here.
@@ -83,7 +102,8 @@ if (m_FParams.debug>1)std::cout << "\n SetupAddVolumeMorphogenesis2 \t" << std::
     uint		EpiGen[NUM_GENES]={0};
     Particle_ID = 0;													// NB Particle_ID=0 means "no particle" in ElastIdx.
     Vector3DF 	volV3DF					= max-min;
-    int 		num_particles_to_make	= std::min( mMaxPoints, (8 * int(volV3DF.x*volV3DF.y*volV3DF.z)) );		// 27 * //int(volV3DF.x*volV3DF.y*volV3DF.z / spacing*spacing*spacing);
+    int 		vol_particles			= (volV3DF.x > 0 && volV3DF.y > 0 && volV3DF.z > 0) ? (8 * int(volV3DF.x*volV3DF.y*volV3DF.z)) : 0;
+    int 		num_particles_to_make	= std::min( mMaxPoints, vol_particles );		// 27 * //int(volV3DF.x*volV3DF.y*volV3DF.z / spacing*spacing*spacing);
 
     srand((unsigned int)time(NULL));
     if (m_FParams.debug>1)std::cout<<"\nSetupAddVolumeMorphogenesis2: num_particles_to_make="<<num_particles_to_make<<",   min=("<<min.x<<","<<min.y<<","<<min.z<<"), max=("<<max.x<<","<<max.y<<","<<max.z<<") "<<std::flush;
@@ -97,7 +117,7 @@ if (m_FParams.debug>1)std::cout << "\n SetupAddVolumeMorphogenesis2 \t" << std::
         Vel.x	= 0; Vel.y=0; Vel.z=0;
         Age 	= 0;
         																// Colour of particles
-        Vector3DF clr ( (pos.x-min.x)/dx, 0, (pos.z-min.z)/dz );
+        Vector3DF clr ( (dx > 0.0f) ? (Pos.x-min.x)/dx : 0.0f, 0, (dz > 0.0f) ? (Pos.z-min.z)/dz : 0.0f );
 		clr		*= 0.8;
 		clr		+= 0.2;
 		clr.Clamp (0, 1.0);

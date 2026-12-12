@@ -179,6 +179,7 @@ _deps
 /data/out/*
 /data/tests*
 /data/report*
+/data/NsightProfiling*
 /Debug/
 ./old-*
 *.kdev4

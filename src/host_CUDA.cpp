@@ -56,6 +56,7 @@ void FluidSystem::FluidSetupCUDA ( int num, int gsrch, int3 res, float3 size, fl
 }
 
 void FluidSystem::FluidParamCUDA ( float ss, float sr, float pr, float mass, float rest, float3 bmin, float3 bmax, float estiff, float istiff, float visc, float surface_tension, float damp, float fmin, float fmax, float ffreq, float gslope, float gx, float gy, float gz, float al, float vl, float a_f, float a_p ){
+    m_FParams.sim_scale = ss;
     m_FParams.psimscale = ss;
     m_FParams.psmoothradius = sr;
     m_FParams.pradius = pr;
@@ -413,7 +414,7 @@ void FluidSystem::PrefixSumCellsCUDA ( int zero_offsets ){
         if (denselist_len[gene] > densebuff_len[gene]) {                            // write pointer and size to FDENSE_LISTS and FDENSE_LIST_LENGTHS 
             if (m_FParams.debug>1)printf("\n\nPrefixSumCellsCUDA: enlarging densebuff_len[%u],  m_Fluid.gpuptr(FDENSE_LIST_LENGTHS)[gene]=%llu .\t",gene, m_Fluid.gpuptr(FDENSE_LIST_LENGTHS)[gene] );
             while(denselist_len[gene] >  densebuff_len[gene]) densebuff_len[gene] *=4;                  // m_Fluid.bufI(FDENSE_BUF_LENGTHS)[i]
-            AllocateBufferDenseLists( gene, sizeof(uint), m_Fluid.bufI(FDENSE_LIST_LENGTHS)[gene], FDENSE_LISTS );   // NB frees previous buffer &=> clears data
+            AllocateBufferDenseLists( gene, sizeof(uint), densebuff_len[gene], FDENSE_LISTS );          // NB frees previous buffer &=> clears data
         }
     }
                                                                                                     time_point_PrefixSumCellsCUDA[16]	= std::chrono::steady_clock::now();
@@ -745,9 +746,16 @@ void FluidSystem::ComputePressureCUDA (){
     uint mMaxPoints_ = 0;
     if(launchParams.gene_activity=='y')  mMaxPoints_ = mMaxPoints ;
 
-    void* args[2] = { &mActivePoints, &mMaxPoints };
+    if (mMaxPoints_ > 0) {
+        TransferToTempCUDA ( FCONC, mMaxPoints * sizeof(float[NUM_TF]) );
+    }
+    void* args[2] = { &mActivePoints, &mMaxPoints_ };
     //cout<<"\nComputePressureCUDA: mActivePoints="<<mActivePoints<<std::flush;
     cuCheck ( cuLaunchKernel ( m_Func[FUNC_COMPUTE_PRESS],  m_FParams.numBlocks, 1, 1, m_FParams.numThreads, 1, 1, 0, NULL, args, NULL), "ComputePressureCUDA", "cuLaunch", "FUNC_COMPUTE_PRESS", mbDebug);
+    if (mMaxPoints_ > 0) {
+        cuCheck(cuCtxSynchronize(), "ComputePressureCUDA", "cuCtxSynchronize", "Before FCONC copy from temp", mbDebug);
+        TransferFromTempCUDA ( FCONC, mMaxPoints * sizeof(float[NUM_TF]) );
+    }
 }
 
 void FluidSystem::ComputeDiffusionCUDA(){
@@ -761,6 +769,8 @@ void FluidSystem::ComputeDiffusionCUDA(){
 }
 
 void FluidSystem::ComputeForceCUDA (){
+    // Zero FFORCE before each force pass so multi-step inner physical loops do not accumulate stale forces.
+    cuCheck ( cuMemsetD32 ( m_Fluid.gpu(FFORCE), 0, mMaxPoints * 3 ), "ComputeForceCUDA", "cuMemsetD32", "FFORCE", mbDebug );
     //if (m_FParams.debug>1)printf("\n\nFluidSystem::ComputeForceCUDA (),  m_FParams.freeze=%s",(m_FParams.freeze==true) ? "true" : "false");
     void* args[3] = { &m_FParams.pnumActive ,  &m_FParams.freeze, &m_FParams.frame};
     cuCheck ( cuLaunchKernel ( m_Func[FUNC_COMPUTE_FORCE],  m_FParams.numBlocks, 1, 1, m_FParams.numThreads, 1, 1, 0, NULL, args, NULL), "ComputeForceCUDA", "cuLaunch", "FUNC_COMPUTE_FORCE", mbDebug);
@@ -784,14 +794,16 @@ void FluidSystem::ComputeGenesCUDA (){  // for each gene, call a kernel wih the 
         }
     }
     cuCheck(cuCtxSynchronize(), "ComputeGenesCUDA", "cuCtxSynchronize", "After FUNC_COMPUTE_GENE_ACTION & before FUNC_TALLY_GENE_ACTION", mbDebug);
-    for (int gene=0;gene<NUM_GENES;gene++) {
-        uint list_length = m_Fluid.bufI(FDENSE_LIST_LENGTHS)[gene];
-        void* args[3] = { &m_FParams.pnumActive, &gene, &list_length };
+    // Tally accumulated ftemp FCONC and FEPIGEN changes once over living cells (gene 2).
+    {
+        int living_gene = 2;
+        uint list_length = m_Fluid.bufI(FDENSE_LIST_LENGTHS)[living_gene];
+        void* args[3] = { &m_FParams.pnumActive, &living_gene, &list_length };
         int numBlocks, numThreads;
         computeNumBlocks ( list_length , m_FParams.threadsPerBlock, numBlocks, numThreads);
         
         if( numBlocks>0 && numThreads>0){
-            if (m_FParams.debug>1) std::cout<<"\nCalling m_Func[FUNC_TALLY_GENE_ACTION], gene="<<gene<<", list_length="<<list_length<<", numBlocks="<<numBlocks<<", numThreads="<<numThreads<<"\n"<<std::flush;
+            if (m_FParams.debug>1) std::cout<<"\nCalling m_Func[FUNC_TALLY_GENE_ACTION], gene="<<living_gene<<", list_length="<<list_length<<", numBlocks="<<numBlocks<<", numThreads="<<numThreads<<"\n"<<std::flush;
             cuCheck ( cuLaunchKernel ( m_Func[FUNC_TALLY_GENE_ACTION],  numBlocks, 1, 1, numThreads, 1, 1, 0, NULL, args, NULL), "ComputeGenesCUDA", "cuLaunch", "FUNC_TALLY_GENE_ACTION", mbDebug);
         }
     }
@@ -943,8 +955,8 @@ void FluidSystem::TransferPosVelVevalFromTemp (){
 
 void FluidSystem::ZeroVelCUDA (){                                       // Used to remove velocity, kinetic energy and momentum during initialization.
     cuCheck(cuCtxSynchronize(), "Run", "cuCtxSynchronize", "After freeze Run2PhysicalSort ", mbDebug);
-    cuCheck ( cuMemsetD32 ( m_Fluid.gpu(FVEL),   0.0,  mMaxPoints ),  "ZeroVelCUDA", "cuMemsetD32", "FVEL",        mbDebug);
-    cuCheck ( cuMemsetD32 ( m_Fluid.gpu(FVEVAL), 0.0,  mMaxPoints ),  "ZeroVelCUDA", "cuMemsetD32", "FVEVAL",      mbDebug);
+    cuCheck ( cuMemsetD32 ( m_Fluid.gpu(FVEL),   0,  mMaxPoints * 3 ),  "ZeroVelCUDA", "cuMemsetD32", "FVEL",        mbDebug);
+    cuCheck ( cuMemsetD32 ( m_Fluid.gpu(FVEVAL), 0,  mMaxPoints * 3 ),  "ZeroVelCUDA", "cuMemsetD32", "FVEVAL",      mbDebug);
     cuCheck(cuCtxSynchronize(), "Run", "cuCtxSynchronize", "After freeze ZeroVelCUDA ", mbDebug);
 }
 

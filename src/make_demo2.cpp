@@ -12,16 +12,21 @@ typedef	unsigned int		uint;
 int main ( int argc, const char** argv ) 
 {
     char input_folder[256];
-    char output_folder[256];
+    char output_folder[256] = {0};
+    bool has_output_arg = (argc == 3);
     if ((argc != 3) && (argc !=2)) {
-        printf ( "usage: make_demo2 input_folder output_folder.\
-        \nNB input_folder must contain \"SpecificationFile.txt\", output will be wrtitten to \"output_folder/out_data_time/\".\
+        printf ( "usage: make_demo2 input_folder [output_folder].\
+        \nNB input_folder must contain \"SpecificationFile.txt\", output will be written to \"output_folder\".\
         \nIf output_folder is not given the value from SpecificationFile.txt will be used.\n" );
         return 0;
     } else {
-        sprintf ( input_folder, "%s", argv[1] );
-        sprintf ( output_folder, "%s", argv[2] );
-        printf ( "input_folder = %s , output_folder = %s\n", input_folder, output_folder );
+        snprintf ( input_folder, sizeof(input_folder), "%s", argv[1] );
+        if (has_output_arg) {
+            snprintf ( output_folder, sizeof(output_folder), "%s", argv[2] );
+            printf ( "input_folder = %s , output_folder = %s\n", input_folder, output_folder );
+        } else {
+            printf ( "input_folder = %s , output_folder = <from SpecificationFile.txt>\n", input_folder );
+        }
     }
 																						cout << "\nmake_demo2: chk_1 "<<std::flush;
 																						// Initialize
@@ -47,7 +52,11 @@ int main ( int argc, const char** argv )
 																													<<", \nfluid.launchParams.genomePath = "<<fluid.launchParams.genomePath
 																													<<", \nfluid.launchParams.pointsPath = "<<fluid.launchParams.pointsPath
 																													<<", \nfluid.launchParams.spacing    = "<<fluid.launchParams.spacing	<<std::flush;
-	for(int i=0; i<256; i++){fluid.launchParams.outPath[i] = output_folder[i];}
+    if (has_output_arg) {
+        snprintf(fluid.launchParams.outPath, sizeof(fluid.launchParams.outPath), "%s", output_folder);
+    } else {
+        snprintf(output_folder, sizeof(output_folder), "%s", fluid.launchParams.outPath);
+    }
     
     if(mkdir(output_folder, 0755) == -1) 								cerr << "\nError :  failed to create output_folder.\n" << strerror(errno) << endl;
     																					else cout << "output_folder created\n"; // NB 0755 = rwx owner, rx for others.

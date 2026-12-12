@@ -65,8 +65,8 @@ void FluidSystem::ReadGenome( const char * relativePath){
     ret=0;
     ret += std::fscanf(genes_file,"\nTranscription Factors (tf_difusibility,tf_breakdown_rate) \n" );
     for(i=0; i<num_tf; i++) { 
-        ret += std::fscanf(genes_file,"\t%u,\t",&m_FGenome.tf_diffusability[i] );
-        ret += std::fscanf(genes_file,"%u,\t",&m_FGenome.tf_breakdown_rate[i] );
+        ret += std::fscanf(genes_file,"\t%f,\t",&m_FGenome.tf_diffusability[i] );
+        ret += std::fscanf(genes_file,"%f,\t",&m_FGenome.tf_breakdown_rate[i] );
         if (m_FParams.debug>1)std::cout <<"\t("<< m_FGenome.tf_diffusability[i] <<"," << m_FGenome.tf_breakdown_rate[i] <<"),"<< std::flush;
     }
     if (ret != NUM_TF*2)if (m_FParams.debug>1) std::cout << "\nvoid FluidSystem::ReadGenome, Transcription Factor read failure !  gene number = " << i << ", ret = "<< ret <<"\n " << std::flush;
@@ -140,8 +140,8 @@ void FluidSystem::WriteGenome( const char * relativePath){
     }
     fprintf(fp, "\nTranscription Factors (tf_difusibility,tf_breakdown_rate) \n" );
     for(int i=0; i<NUM_TF; i++) {    
-        fprintf(fp, "\t%i,\t", m_FGenome.tf_diffusability[i] );
-        fprintf(fp, "%i,\t", m_FGenome.tf_breakdown_rate[i] );
+        fprintf(fp, "\t%f,\t", m_FGenome.tf_diffusability[i] );
+        fprintf(fp, "%f,\t", m_FGenome.tf_breakdown_rate[i] );
     }
     fprintf(fp, "\n\nRemodelling parameters, rows : elastin,collagen,apatite" );
     fprintf(fp, "\ncollumns : /*triggering bond parameter changes*/, /*triggering particle changes*/, /*initial values for new bonds*/" );
@@ -169,8 +169,8 @@ void FluidSystem::WriteGenome( const char * relativePath){
         uint mutability[NUM_GENES];\n\
         uint delay[NUM_GENES];\n\
         uint sensitivity[NUM_GENES][NUM_GENES];     // for each gene, its sensitivity to each TF or morphogen\n\
-        uint tf_diffusability[NUM_TF];              // for each transcription_factor, the diffusion and breakdown rates of its TF.\n\
-        uint tf_breakdown_rate[NUM_TF];\n\
+        float tf_diffusability[NUM_TF];             // for each transcription_factor, the diffusion and breakdown rates of its TF.\n\
+        float tf_breakdown_rate[NUM_TF];\n\
                                                     // sparse lists final entry = num elem, other entries (elem_num, param)\n\
         int secrete[NUM_GENES][2*NUM_TF+1];         // -ve secretion => active breakdown. Can be useful for pattern formation.\n\
         int activate[NUM_GENES][2*NUM_GENES+1];\n\
@@ -715,6 +715,7 @@ void FluidSystem::SavePointsCSV2 ( const char * relativePath, int frame ){
         Particle_ID = getParticle_ID(i);//# uint  original pnum, used for bonds between particles. 32bit, track upto 4Bn particles.
         if(*Particle_ID==0){
          if (m_FParams.debug>1) std::cerr << "SavePointsCSV2: Particle_ID = pointer not assigned. i="<<i<<". \t" << std::flush;
+         fflush(fp); fclose(fp);
          return;
         }
         // ? should I be splitting mass_radius with bitshift etc  OR just use two uit arrays .... where are/will these used anyway ?
@@ -816,7 +817,7 @@ void FluidSystem::ReadPointsCSV2 ( const char * relativePath, int gpu_mode, int 
     int result=-2;
     result = std::fscanf(points_file, "i,, x coord, y coord, z coord\t\t x vel, y vel, z vel\t\t age,  color\t\t FELASTIDX[%u*%u]", &bond_data, &data_per_bond);
 																																										//if (m_FParams.debug>1) std::cout<<"\n\n ReadPointsCSV2() line 1241: scanf result="<<result<<"\n"<<std::flush;
-    for (int i=0; i<data_per_bond; i++) result+=std::fscanf(points_file, ",(%u)[0]curIdx, [1]elastLim, [2]restLn, [3]modulus, [4]damping, [5]partID, [6]stress_sq integrator, [7]stress integrator, [8]change-type,,  ",&discard_uint);
+    for (int i=0; i<bond_data; i++) result+=std::fscanf(points_file, ",(%u)[0]curIdx, [1]elastLim, [2]restLn, [3]modulus, [4]damping, [5]partID, [6]stress_sq integrator, [7]stress integrator, [8]change-type,,  ",&discard_uint);
     bond_data = bond_data * data_per_bond;
     result += fscanf(points_file, "\t");
 																																										//if (m_FParams.debug>1) std::cout<<"\n ReadPointsCSV2() line 1246: scanf result="<<result<<"\n"<<std::flush;
@@ -1370,7 +1371,7 @@ void FluidSystem::WriteExampleSpecificationFile ( const char * relativePath ){ /
     ret += std::fprintf ( SpecFile, "steps_per_InnerPhysicalLoop = %u\n ", launchParams.steps_per_InnerPhysicalLoop );
     ret += std::fprintf ( SpecFile, "steps_per_file = %u\n ", launchParams.steps_per_file );
     ret += std::fprintf ( SpecFile, "freeze_steps = %u\n ", launchParams.freeze_steps );
-    ret += std::fprintf ( SpecFile, "motion = %u\n ", launchParams.freeze_steps );
+    ret += std::fprintf ( SpecFile, "motion = %u\n ", launchParams.motion );
     ret += std::fprintf ( SpecFile, "\n");
     
     ret += std::fprintf ( SpecFile, "debug = %u\n ", launchParams.debug );

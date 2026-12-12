@@ -123,41 +123,80 @@ cout << "\nFluidSystem::InitializeCuda : chk_1 "<<std::flush;
 	uint old_debug = m_FParams.debug;
 	m_FParams.debug	= 2;
     																				if (m_FParams.debug>1)std::cout << "FluidSystem::InitializeCuda () \n";
-    char* morphogenesis_path = std::getenv("MORPHOGENESIS_HOME");					cout << "\nFluidSystem::InitializeCuda : chk_1.1	morphogenesis_ptx : "<< morphogenesis_path<< std::flush;
+    const char* morphogenesis_path = std::getenv("MORPHOGENESIS_HOME");
+    if (morphogenesis_path == nullptr) {
+        std::cerr << "\nERROR: MORPHOGENESIS_HOME environment variable is not set.\n" << std::flush;
+        Exit_no_CUDA();
+    }
+    while (*morphogenesis_path == ':') morphogenesis_path++;
+    if (*morphogenesis_path == '\0') {
+        std::cerr << "\nERROR: MORPHOGENESIS_HOME environment variable is empty.\n" << std::flush;
+        Exit_no_CUDA();
+    }
+    if (m_FParams.debug>1) std::cout << "\nFluidSystem::InitializeCuda : chk_1.1\tmorphogenesis_ptx : " << morphogenesis_path << std::flush;
 
-    char morphogenesis_ptx[256];
-    //Find release-type & path to ptx file
-    sprintf( morphogenesis_ptx, "%s/ptx", morphogenesis_path); 						cout << "\nFluidSystem::InitializeCuda : chk_1.1.1  morphogenesis_ptx : "<< morphogenesis_ptx<< std::flush;
-    																										/*
-                                                                                                             	morphogenesis_ptx : 	/home/nick/apps/morphogenesis/0.1.1/ptx
-                                                                                                            */
-    DIR *dir = opendir(morphogenesis_ptx);											cout << "\nFluidSystem::InitializeCuda : chk_1.1.2 "<< std::flush;
+    char morphogenesis_ptx[512];
+    // Find release-type & path to ptx file
+    snprintf(morphogenesis_ptx, sizeof(morphogenesis_ptx), "%s/ptx", morphogenesis_path);
+    if (m_FParams.debug>1) std::cout << "\nFluidSystem::InitializeCuda : chk_1.1.1  morphogenesis_ptx : " << morphogenesis_ptx << std::flush;
 
-    const char *name;
+    DIR *dir = opendir(morphogenesis_ptx);
+    if (dir == nullptr) {
+        std::cerr << "\nERROR: Could not open PTX directory: " << morphogenesis_ptx << "\n" << std::flush;
+        Exit_no_CUDA();
+    }
+
+    const char *name = nullptr;
     const char* names[5]= { "objects", "objects-Debug", "objects-Release", "objects-RelWithDebInfo", "objects-MinSizeRel" };
-    struct dirent *ent;
-    int entry_num = 0;
+    char preferred_name[64] = {0};
+#ifdef MORPHOGENESIS_BUILD_TYPE
+    snprintf(preferred_name, sizeof(preferred_name), "objects-%s", MORPHOGENESIS_BUILD_TYPE);
+#endif
+    char ptx_path[1024] = {0};
 
-																					cout << "\nFluidSystem::InitializeCuda : chk_1.2 "<<std::flush;
-    while((ent = readdir(dir)) != NULL) {
-        																			if (m_FParams.debug>1)std::cout << "\nInitializeCuda: chk 6, ent->d_name="<<ent->d_name<<", entry_num="<< entry_num <<" \n";
-        for (int i=0; i<5; i++){
-            																		if (m_FParams.debug>1)std::cout << "i="<<i<<", std::strcmp("<< ent->d_name <<", "<< names[i] <<") == " << std::strcmp(ent->d_name, names[i]) << "\n";
-            if (std::strcmp(ent->d_name, names[i]) == 0 ){
-                																	if (m_FParams.debug>1)std::cout << "Match ent->d_name = names["<<i<<"] =  "<< names[i] << "\n";
-                name = names[i];
-                break;
+    // Prefer the PTX matching this binary's CMake build type, if present.
+    if (preferred_name[0] != '\0') {
+        char candidate[1024];
+        snprintf(candidate, sizeof(candidate), "%s/%s/fluid_systemPTX/fluid_system_cuda.ptx", morphogenesis_ptx, preferred_name);
+        if (std::filesystem::exists(candidate)) {
+            name = preferred_name;
+            snprintf(ptx_path, sizeof(ptx_path), "%s", candidate);
+        }
+    }
+
+    // Fallback: pick the most recently modified fluid_system_cuda.ptx among known objects* directories.
+    if (name == nullptr) {
+        std::filesystem::file_time_type newest_time;
+        bool found = false;
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            for (int i = 0; i < 5; i++) {
+                if (std::strcmp(ent->d_name, names[i]) == 0) {
+                    char candidate[1024];
+                    snprintf(candidate, sizeof(candidate), "%s/%s/fluid_systemPTX/fluid_system_cuda.ptx", morphogenesis_ptx, names[i]);
+                    if (std::filesystem::exists(candidate)) {
+                        auto mtime = std::filesystem::last_write_time(candidate);
+                        if (!found || mtime > newest_time) {
+                            newest_time = mtime;
+                            name = names[i];
+                            snprintf(ptx_path, sizeof(ptx_path), "%s", candidate);
+                            found = true;
+                        }
+                    }
+                    break;
+                }
             }
         }
-        if (name != NULL) break;
-        entry_num++;
     }
-																											cout << "\nFluidSystem::InitializeCuda : chk_2 "<<std::flush;
-    char ptx_path[256];
-    sprintf(ptx_path, "%s/%s/fluid_systemPTX/fluid_system_cuda.ptx", morphogenesis_ptx, name);
-                                                                                                            if (m_FParams.debug>1)std::cout	<<"\n release type   = "	<<name
-																																			<<"\n ptx path       = "	<<ptx_path	<<std::flush;
-	cuCheck ( cuModuleLoad ( &m_Module, ptx_path), "LoadKernel", "cuModuleLoad", morphogenesis_ptx, mbDebug);
+    closedir(dir);
+
+    if (name == nullptr) {
+        std::cerr << "\nERROR: No compiled PTX objects directory found under: " << morphogenesis_ptx << "\n" << std::flush;
+        Exit_no_CUDA();
+    }
+
+    if (m_FParams.debug>1) std::cout << "\n release type   = " << name << "\n ptx path       = " << ptx_path << std::flush;
+    cuCheck ( cuModuleLoad ( &m_Module, ptx_path), "LoadKernel", "cuModuleLoad", ptx_path, mbDebug);
     char buff[FILENAME_MAX];
     getcwd( buff, FILENAME_MAX );
     std::string current_working_dir(buff);
@@ -1510,9 +1549,9 @@ void FluidSystem::SetupExampleGenome()  {   // need to set up a demo genome
     for(int i=0; i< NUM_GENES; i++) m_FGenome.delay[i] = 1;
     for(int i=0; i< NUM_GENES; i++) for(int j=0; j< NUM_GENES; j++) m_FGenome.sensitivity[i][j] = j;
         
-    for(int i=0; i< NUM_TF/2; i++)      m_FGenome.tf_diffusability[i]    = 0;           // 1st half of TFs are non-diffusible.
-    for(int i=NUM_TF/2; i< NUM_TF; i++) m_FGenome.tf_diffusability[i]    = 1;
-    for(int i=0; i< NUM_TF; i++)        m_FGenome.tf_breakdown_rate[i]  = 1;
+    for(int i=0; i< NUM_TF/2; i++)      m_FGenome.tf_diffusability[i]    = 0.0f;         // 1st half of TFs are non-diffusible.
+    for(int i=NUM_TF/2; i< NUM_TF; i++) m_FGenome.tf_diffusability[i]    = 1.0f;
+    for(int i=0; i< NUM_TF; i++)        m_FGenome.tf_breakdown_rate[i]  = 1.0f;
     
     for(int i=0; i< NUM_GENES; i++) for(int j=0; j< 2*NUM_TF+1; j++) m_FGenome.secrete[i][j]=0;     // 1st zero arrays.
     for(int i=0; i< NUM_GENES; i++) for(int j=0; j< 2*NUM_TF+1; j++) m_FGenome.activate[i][j]=0;

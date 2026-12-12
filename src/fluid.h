@@ -196,15 +196,15 @@
 //	enum {/*0*/current_index, /*1*/elastic_limit, /*2*/rest_length, /*3*/modulus, /*4*/damping_coeff, /*5*/particle_ID, /*6 bond_index*/ strain_sq_integrator, /*7*/strain_integrator, /*8*/change_type};//FELASTIDX
 
 	struct Bond {
-        int		j;							//0
+        uint	j;							//0 current_index
         float	elastic_limit;				//1
         float	restlength;					//2
         float	modulus;					//3
         float	damping_coeff;				//4
         uint	other_particle_ID;			//5
-        uint	bondIndex;					//6
-        float	strain_integrator_;			//7
-        float	change_type;				//8
+        float	strain_sq_integrator_;		//6 strain_sq_integrator
+        float	strain_integrator_;			//7 strain_integrator
+        uint	change_type;				//8
     };
 
     struct Bonds{
@@ -407,8 +407,8 @@
         uint mutability[NUM_GENES];
         uint delay[NUM_GENES];
         uint sensitivity[NUM_GENES][NUM_GENES];     // for each gene, its sensitivity to each TF or morphogen
-        uint tf_diffusability[NUM_TF];              // for each transcription_factor, the diffusion and breakdown rates of its TF.
-        uint tf_breakdown_rate[NUM_TF];
+        float tf_diffusability[NUM_TF];             // for each transcription_factor, the diffusion and breakdown rates of its TF.
+        float tf_breakdown_rate[NUM_TF];
                                                     // sparse lists final entry = num elem, other entries (elem_num, param)
         int secrete[NUM_GENES][2*NUM_TF+1];         // -ve secretion => active breakdown. Can be useful for pattern formation.
         int activate[NUM_GENES][2*NUM_GENES+1];

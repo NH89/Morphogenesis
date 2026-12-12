@@ -86,6 +86,8 @@ set(CMAKE_NINJA_FORCE_RESPONSE_FILE "ON" CACHE BOOL "Force Ninja to use response
  #   MODULES ${VTK_LIBRARIES}
  # )
 
+add_compile_definitions(MORPHOGENESIS_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
+
 include_directories(${CUDA_INCLUDE_DIRS} ${VTK_INCLUDE_DIRS} "/usr/local/include" "/usr/include" )#"/home/hoc041/Programming/Cuda/fluids_v4/"
 
 add_library(fluid_systemPTX OBJECT  fluid_system_cuda.cu  fluid_system_cuda.cuh)
@@ -93,27 +95,29 @@ set_property(TARGET fluid_systemPTX PROPERTY CUDA_PTX_COMPILATION ON)
 set_property(TARGET fluid_systemPTX PROPERTY CUDA_SEPARABLE_COMPILATION ON)
 #set(output_file ${CMAKE_CURRENT_BINARY_DIR}/embedded_objs.h)
 
-get_filename_component(cuda_compiler_bin "${CMAKE_CUDA_COMPILER}" DIRECTORY)
-find_program(bin_to_c  NAMES bin2c  PATHS ${cuda_compiler_bin}  )
-if(NOT bin_to_c)
-  message(FATAL_ERROR
-    "bin2c not found:\n"
-    "  CMAKE_CUDA_COMPILER='${CMAKE_CUDA_COMPILER}'\n"
-    "  cuda_compiler_bin='${cuda_compiler_bin}'\n"
+if(output_file)
+  get_filename_component(cuda_compiler_bin "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+  find_program(bin_to_c  NAMES bin2c  PATHS ${cuda_compiler_bin}  )
+  if(NOT bin_to_c)
+    message(FATAL_ERROR
+      "bin2c not found:\n"
+      "  CMAKE_CUDA_COMPILER='${CMAKE_CUDA_COMPILER}'\n"
+      "  cuda_compiler_bin='${cuda_compiler_bin}'\n"
+      )
+  endif()
+
+  add_custom_command(
+    OUTPUT "${output_file}"
+    COMMAND ${CMAKE_COMMAND}
+      "-DBIN_TO_C_COMMAND=${bin_to_c}"
+      "-DOBJECTS=$<TARGET_OBJECTS:fluid_systemPTX>"
+      "-DOUTPUT=${output_file}"
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/bin2c_wrapper.cmake
+    VERBATIM
+    DEPENDS $<TARGET_OBJECTS:fluid_systemPTX>
+    COMMENT "Converting Object files to a C header"
     )
 endif()
-
-add_custom_command(
-  OUTPUT "${output_file}"
-  COMMAND ${CMAKE_COMMAND}
-    "-DBIN_TO_C_COMMAND=${bin_to_c}"
-    "-DOBJECTS=$<TARGET_OBJECTS:fluid_systemPTX>"
-    "-DOUTPUT=${output_file}"
-    -P ${CMAKE_CURRENT_SOURCE_DIR}/bin2c_wrapper.cmake
-  VERBATIM
-  DEPENDS $<TARGET_OBJECTS:fluid_systemPTX>
-  COMMENT "Converting Object files to a C header"
-  )
 
 add_executable(load_sim
         load_sim.cpp
@@ -274,7 +278,7 @@ target_link_libraries(thread_demo PRIVATE -lpthread )
 
 # vtk_module_autoinit is needed
 vtk_module_autoinit(
-   TARGETS load_sim check_demo make_demo make_demo2 SpecfileBatchGenerator
+   TARGETS load_sim check_demo make_demo make_demo2 make_clock_wavefront_hox_demo SpecfileBatchGenerator
    MODULES ${VTK_LIBRARIES}
 )
 

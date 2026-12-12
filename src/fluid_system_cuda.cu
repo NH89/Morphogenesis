@@ -696,7 +696,7 @@ extern "C" __global__ void computePressure ( int pnum,  int max_pnum )						// n
     //// concentration & diffusability of TFs
     float newConc[NUM_TF]		= {0};
     float currentConc[NUM_TF]	= {0};
-    uint diffusability[NUM_TF]	= {0};
+    float diffusability[NUM_TF]	= {0};
     if(max_pnum >0){
     	for (int j = 0; j < NUM_TF; j++){
     	    currentConc[j]		= fbuf.bufF(FCONC)[ j*max_pnum +i];
@@ -704,12 +704,12 @@ extern "C" __global__ void computePressure ( int pnum,  int max_pnum )						// n
     	}
     	for (int j = 0; j < NUM_TF; j++){
     	    diffusability[j]	= fgenome.tf_diffusability[j];
-    	   // if(i==10)	printf("\nkernel computeDiffusion()_2 i=%i,  diffusability[%i]=%u", i, j,  diffusability[j] );
+    	   // if(i==10)	printf("\nkernel computeDiffusion()_2 i=%i,  diffusability[%i]=%f", i, j,  diffusability[j] );
     	}
     }
 																				// max length in simulation space							//register float d2 = fparam.psimscale * fparam.psimscale;
 	// Get simulation parameters
-	register float r2	= fparam.r2;											// = m_FParams.psmoothradius^2 / m_FParams.psimscale^2		// / d2;
+	register float rd2	= fparam.rd2;											// = m_FParams.psmoothradius^2 / m_FParams.psimscale^2
 	register float H	= fparam.H;												// = m_FParams.psmoothradius / m_FParams.psimscale;
 	register float sr	= fparam.psmoothradius;
 
@@ -732,20 +732,19 @@ extern "C" __global__ void computePressure ( int pnum,  int max_pnum )						// n
 
             if(pndx>= pnum){/*printf("\n## computePressure(..) (pndx%i>= pnum%i)", pndx, pnum);*/ break;}
             ///// pressure ///////
-			if ( dsq < r2 && dsq > 0.0) {										// if(in-range && not the same particle) ie unused particles can be stored at one point.	//nb dsq=0 -> sum+=1
-                dsq 	= (fparam.rd2 - dsq) * fparam.d2;		/*pvt_Range[idx]*//*.w*/
-				sum 	+= dsq * dsq * dsq;
+			if ( dsq < rd2 && dsq > 0.0f) {										// if(in-range && not the same particle) ie unused particles can be stored at one point.
+                float diff_r2 = (rd2 - dsq) * fparam.d2;
+				sum 	+= diff_r2 * diff_r2 * diff_r2;
 
                 ///// diffusion //////
                 if(max_pnum >0){
-					// distance falloff, diffusion rate scalar
-            		float c = 0.01f * (r2 - dsq) / r2;
+					// distance falloff, diffusion rate scalar (using original dsq in simulation units)
+            		float falloff = 0.01f * (rd2 - dsq) / rd2;
             		// chemical loop
             		// for each chemical in this neighbour particle, exchange an amount relative to the diffusion rate with us
-            		// get the j'th chemical from this particle and exchange
             		#pragma unroll
-            		for (int j = NUM_TF/2; j < NUM_TF; j++) {					// ### TODO need a compile timne solution wrt which TFs are diffusable morphogens.
-                		if(diffusability[j]) newConc[j] += diffusability[j] * c * (fbuf.bufF(FCONC)[  j*max_pnum + pndx ] - currentConc[j]);
+            		for (int j = NUM_TF/2; j < NUM_TF; j++) {					// ### TODO need a compile time solution wrt which TFs are diffusable morphogens.
+                		if(diffusability[j] > 0.0f) newConc[j] += diffusability[j] * falloff * (fbuf.bufF(FCONC)[ j*max_pnum + pndx ] - currentConc[j]);
                 	}
                 }
 			}
@@ -784,17 +783,16 @@ extern "C" __global__ void computePressure ( int pnum,  int max_pnum )						// n
 		sum += dsq * dsq * dsq;
 	}
 */
-	// Save Pressure to buffer
+	// Save Pressure & Reciprocal Density to buffers
 	sum 						= sum * fparam.pmass * fparam.poly6kern;
-	if ( sum == 0.0 ) sum		= 1.0;
-	fbuf.bufF(FPRESS)  [ i ] 	= ( sum - fparam.prest_dens ) * fparam.pintstiff;
+	if ( sum == 0.0f ) sum		= 1.0f;
+	fbuf.bufF(FPRESS)   [ i ] 	= ( sum - fparam.prest_dens ) * fparam.pintstiff;
+	fbuf.bufF(FDENSITY) [ i ] 	= 1.0f / sum;
 
     if(max_pnum >0){
     	#pragma unroll
     	for (int j = 0; j < NUM_TF; j++){
-    	    // printf("\nkernel computeDiffusion()_4 i=%u,  fgenome.tf_breakdown_rate[%u]=%f,    currentConc[j]=%f,    newConc[j]=%f",\
-    	    //                                       i,       j,  fgenome.tf_breakdown_rate[j],  currentConc[j],       newConc[j]     );
-    	    fbuf.bufF(FCONC)[j*max_pnum +i] = fgenome.tf_breakdown_rate[j] * (currentConc[j] + newConc[j]);
+    	    ftemp.bufF(FCONC)[j*max_pnum + i] = fmaxf(0.0f, fgenome.tf_breakdown_rate[j] * (currentConc[j] + newConc[j]));
     	}
     }
 }
@@ -814,7 +812,7 @@ extern "C" __global__ void computeGeneAction ( int pnum, int gene, uint list_len
     //printf("\nDelay=%i, particle_index=%u\t", delay, particle_index);
     if (0 < delay && delay < INT_MAX){                                                                           	// (FEPIGEN==INT_MAX) => active & not counting down.
         fbuf.bufI(FEPIGEN)[gene*fparam.maxPoints + particle_index]--;                                           	// (FEPIGEN<1) => inactivated @ insertParticles(..)
-        if (delay==1  &&  gene<NUM_GENES 	&& fbuf.bufI(FEPIGEN)[ (gene+1)*fparam.maxPoints + particle_index ] )  	// If next gene is active, start count down to inactivate it.
+        if (delay==1  &&  (gene+1)<NUM_GENES  && fbuf.bufI(FEPIGEN)[ (gene+1)*fparam.maxPoints + particle_index ] )  // If next gene is active, start count down to inactivate it.
             fbuf.bufI(FEPIGEN)[(gene+1)*fparam.maxPoints + particle_index] 		= fgenome.delay[gene+1] ;           // Start countdown to silence next gene.
     }                                                                                               				// (fgenome.delay[gene+1]==INT_MAX) => barrier to spreading inactivation.
 
@@ -826,46 +824,59 @@ extern "C" __global__ void computeGeneAction ( int pnum, int gene, uint list_len
     																								/*if(i==list_len-1)printf("\ncomputeGeneAction Chk : gene=%u, i=%u, list_len=%u, particle_index=%u, pnum=%u ,  sensitivity[15]=%u.\t",
             																																				gene, i, list_len, particle_index, pnum, sensitivity[15]); */                             // debug chk
 	/// activity of this gene due to SUM (tf * sensitivity)
-    float activity				=0;                                                                               	// compute current activity of gene
+    float activity				= 0.0f;                                                                             // compute current activity of gene
     #pragma unroll
-    for (int tf=0;tf<NUM_TF;tf++){                                                                  				// read FCONC
+    for (int tf=0;tf<NUM_TF;tf++){                                                                  				// read FCONC (SoA float)
         if(sensitivity[tf]!=0){                                                                     				// skip reading unused fconc[]
-            activity 			+=  sensitivity[tf] * fbuf.bufI(FCONC)[particle_index + fparam.maxPoints*tf];
+            activity 			+=  (float)sensitivity[tf] * fbuf.bufF(FCONC)[tf * fparam.maxPoints + particle_index];
         }                                                           
     }
     ////
     // Compute actions                                             													// Non-difusible TFs inc instructions to particle modification kernel wrt behaviour (cell type).
     // Transcription factor secretion
     int numTF					= fgenome.secrete[gene][2*NUM_TF];                  								// (i) secrete sparse list of TFs  => atomicAdd(ftemp...) to allow async gene kernels.
+    if (numTF > NUM_TF) numTF = NUM_TF;
     for (int tf_=0;tf_<numTF;tf_++){
         int tf					= fgenome.secrete[gene][tf_*2];
         int secretion_rate		= fgenome.secrete[gene][tf_*2 + 1];
-        atomicAdd(	&ftemp.bufI(FCONC)[particle_index*NUM_TF +tf],		secretion_rate*activity);
+        if (tf >= 0 && tf < NUM_TF) {
+            atomicAdd(	&ftemp.bufF(FCONC)[tf * fparam.maxPoints + particle_index], (float)secretion_rate * activity);
+        }
     }
     // Long RNA secretion - changes activation state of another gene.,
-    int numLRNA					= fgenome.activate[gene][2*NUM_GENES];             													// (ii) secrete spare list long RNA => activate other genes.  NB threshold.
+    int numLRNA					= fgenome.activate[gene][2*NUM_GENES];             									// (ii) secrete sparse list long RNA => activate other genes.  NB threshold.
+    if (numLRNA > NUM_GENES) numLRNA = NUM_GENES;
     for (int lrna=0;lrna<numLRNA;lrna++){
         int other_gene			= fgenome.activate[gene][lrna*2];
         int threshold			= fgenome.activate[gene][lrna*2 + 1];
-        if(threshold<activity)
-        atomicAdd(	&ftemp.bufI(FEPIGEN)[other_gene*fparam.maxPoints + particle_index], 		1);   				// what should be the initial state of other_gene when activated ?
+        if (other_gene >= 0 && other_gene < NUM_GENES && (float)threshold < activity) {
+            atomicAdd(	&ftemp.bufI(FEPIGEN)[other_gene*fparam.maxPoints + particle_index], 1u);
+        }
     }
 }
 
-extern "C" __global__ void tallyGeneAction ( int pnum, int gene, uint list_length ){								// called by ComputeGenesCUDA () after computeGeneAction (..) & synchronize().
+extern "C" __global__ void tallyGeneAction ( int pnum, int gene, uint list_length ){								// called once by ComputeGenesCUDA () after computeGeneAction (..) & synchronize().
     uint particle_index = __mul24(blockIdx.x, blockDim.x) + threadIdx.x;                            				// particle index
-    if ( particle_index >= list_length ) return;                                                    				// pnum should be length of list.
-    // ## TODO convert i to particle index _iff_ not called for all particles : use a special dense list for "living tissue", made at same time as gene lists
-    uint i = fbuf.bufII(FDENSE_LISTS)[2][particle_index];                                           				// call for dense list of living cells (gene'2'living/telomere (has genes))
+    if ( particle_index >= list_length ) return;                                                    				// list_length should be length of living-cell dense list.
+    uint i = fbuf.bufII(FDENSE_LISTS)[gene][particle_index];                                           				// call for dense list of living cells (gene 2: living/telomere)
     if ( i >= pnum ) return; 
     
-    float	* fbufFCONC		= &fbuf.bufF( FCONC)[i*NUM_TF];
-    float	* ftempFCONC	= &ftemp.bufF(FCONC)[i*NUM_TF];
-    uint	* fbufFEPIGEN	= &fbuf.bufI( FEPIGEN)[i]; //*NUM_GENES                                             	// TODO FEPIGEN is a uint here. May need to pack binaries for spread & stop. See paper.
-    uint	* ftempFEPIGEN	= &ftemp.bufI(FEPIGEN)[i]; //*NUM_GENES   												// ## need to zero ftemp after counting sort full
+    float	* fbufFCONC		= fbuf.bufF( FCONC);
+    float	* ftempFCONC	= ftemp.bufF(FCONC);
+    uint	* fbufFEPIGEN	= fbuf.bufI( FEPIGEN);
+    uint	* ftempFEPIGEN	= ftemp.bufI(FEPIGEN);
     
-    for(int j=0; j<NUM_TF;j++)      fbufFCONC[j] += ftempFCONC[j];  // *fparam.maxPoints
-    for(int j=0; j<NUM_GENES;j++) fbufFEPIGEN[j*fparam.maxPoints] += ftempFEPIGEN[j*fparam.maxPoints];
+    for (int j = 0; j < NUM_TF; j++) {
+        int idx = j * fparam.maxPoints + i;
+        fbufFCONC[idx] = fmaxf(0.0f, fbufFCONC[idx] + ftempFCONC[idx]);
+    }
+    for (int j = 0; j < NUM_GENES; j++) {
+        int idx = j * fparam.maxPoints + i;
+        if (ftempFEPIGEN[idx] > 0 && fbufFEPIGEN[idx] == 0) {
+            uint init_state = fgenome.delay[j];
+            fbufFEPIGEN[idx] = (init_state > 0) ? init_state : INT_MAX;
+        }
+    }
 }
 
 
@@ -1237,7 +1248,7 @@ extern "C" __global__ void computeBondChanges ( int pnum, uint list_length, uint
     else if (fbufFEPIGEN[6*fparam.maxPoints]>0/*tendon*/)     {tissueType =6;   bond_type[0]=1; bond_type[1]=0; bond_type[2]=0; bond_type[3]=0; } 
     else if (fbufFEPIGEN[7*fparam.maxPoints]>0/*muscle*/)     {tissueType =7;   bond_type[0]=1; bond_type[1]=0; bond_type[2]=0; bond_type[3]=0; } 
     else if (fbufFEPIGEN[10*fparam.maxPoints]>0/*elast lig*/) {tissueType =10;  bond_type[0]=1; bond_type[1]=0; bond_type[2]=0; bond_type[3]=0; } 
-    else if (fbufFEPIGEN[6*fparam.maxPoints]>0/*cartilage*/)  {tissueType =8;   bond_type[0]=1; bond_type[1]=1; bond_type[2]=1; bond_type[3]=1; } 
+    else if (fbufFEPIGEN[8*fparam.maxPoints]>0/*cartilage*/)  {tissueType =8;   bond_type[0]=1; bond_type[1]=1; bond_type[2]=1; bond_type[3]=1; } 
     else                                                      {tissueType =0;   bond_type[0]=0; bond_type[1]=0; bond_type[2]=0; bond_type[3]=0; } 
     
     
@@ -2108,7 +2119,7 @@ extern "C" __global__ void initialize_bonds (int ActivePoints, uint list_length,
     else if (fbufFEPIGEN[6*fparam.maxPoints]>0/*tendon*/)     {tissueType =6;   bond_type[0]=1; bond_type[1]=0; bond_type[2]=0; bond_type[3]=0; } 
     else if (fbufFEPIGEN[7*fparam.maxPoints]>0/*muscle*/)     {tissueType =7;   bond_type[0]=1; bond_type[1]=0; bond_type[2]=0; bond_type[3]=0; } 
     else if (fbufFEPIGEN[10*fparam.maxPoints]>0/*elast lig*/) {tissueType =10;  bond_type[0]=1; bond_type[1]=0; bond_type[2]=0; bond_type[3]=0; } 
-    else if (fbufFEPIGEN[6*fparam.maxPoints]>0/*cartilage*/)  {tissueType =8;   bond_type[0]=1; bond_type[1]=1; bond_type[2]=1; bond_type[3]=1; } 
+    else if (fbufFEPIGEN[8*fparam.maxPoints]>0/*cartilage*/)  {tissueType =8;   bond_type[0]=1; bond_type[1]=1; bond_type[2]=1; bond_type[3]=1; } 
     else                                                      {tissueType =0;   bond_type[0]=0; bond_type[1]=0; bond_type[2]=0; bond_type[3]=0; } 
     /////
     /*
@@ -2129,12 +2140,13 @@ extern "C" __global__ void initialize_bonds (int ActivePoints, uint list_length,
         if(bondToIdx[bond]<ActivePoints){ 
             uintptr [bond*DATA_PER_BOND +0] = bondToIdx[bond];
             floatptr[bond*DATA_PER_BOND +1] = fgenome.param[bond_type[bond]][fgenome.elastLim];
-            floatptr[bond*DATA_PER_BOND +2] = bond_dsq;//fgenome.param[bond_type[bond]][fgenome.default_rest_length]; // sqrt(bond_dsq); // set restlen = initial length
+            floatptr[bond*DATA_PER_BOND +2] = sqrtf(bond_dsq);// set restlen = initial length
             floatptr[bond*DATA_PER_BOND +3] = fgenome.param[bond_type[bond]][fgenome.default_modulus];
             floatptr[bond*DATA_PER_BOND +4] = fgenome.param[bond_type[bond]][fgenome.default_damping];
             uintptr [bond*DATA_PER_BOND +5] = fbuf.bufI(FPARTICLE_ID)[bondToIdx[bond]];
-            uintptr [bond*DATA_PER_BOND +6] = 0;
-            uintptr [bond*DATA_PER_BOND +7] = 0;
+            floatptr[bond*DATA_PER_BOND +6] = 0.0f;
+            floatptr[bond*DATA_PER_BOND +7] = 0.0f;
+            uintptr [bond*DATA_PER_BOND +8] = 0;
         }
     }
     //if(tissueType==9)printf("\n initialize_bonds()5: i=%u, tissueType==9 i.e. 'bone', bond_type[0]=%u, floatptr[0*DATA_PER_BOND +1]=%f, i.e. elastlim",i, bond_type[0], floatptr[0*DATA_PER_BOND +1]);
@@ -3121,7 +3133,7 @@ extern "C" __global__ void weaken_tissue ( int ActivePoints, int list_length, in
 #define DIFFUSE_RATE 10.0   // - replace with: FGenome->difusability[NUM_GENES][2] (above)
 
 //! loops over all the chemicals in the given particle and exchanges chemicals
-extern "C" __device__ void contributeDiffusion(uint i, float3 p, int cell, const float currentConc[NUM_TF], float newConc[NUM_TF], uint diffusability[NUM_TF],  uint max_pnum){
+extern "C" __device__ void contributeDiffusion(uint i, float3 p, int cell, const float currentConc[NUM_TF], float newConc[NUM_TF], float diffusability[NUM_TF],  uint max_pnum){
     // if the cell is empty, skip it
     if (fbuf.bufI(FGRIDCNT)[cell] == 0) return;
 
@@ -3150,7 +3162,7 @@ extern "C" __device__ void contributeDiffusion(uint i, float3 p, int cell, const
             // get the j'th chemical from this particle and exchange
             #pragma unroll
             for (int j = 0; j < NUM_TF; j++) 
-                if(diffusability[j]) newConc[j] += diffusability[j] * c * (fbuf.bufF(FCONC)[  j*max_pnum + pndx ] - currentConc[j]); // pndx * NUM_TF + j
+                if(diffusability[j] > 0.0f) newConc[j] += diffusability[j] * c * (fbuf.bufF(FCONC)[  j*max_pnum + pndx ] - currentConc[j]); // pndx * NUM_TF + j
         }
     }
     // method:
@@ -3182,11 +3194,11 @@ extern "C" __global__ void computeDiffusion(int pnum, int max_pnum){		// ### not
             printf("\nkernel computeDiffusion()_1 i=%i, currentConc[%u]=%f", i, j, currentConc[j]);
         }
     }
-    uint diffusability[NUM_TF];
+    float diffusability[NUM_TF];
     for (int j = 0; j < NUM_TF; j++){
         diffusability[j]				= fgenome.tf_diffusability[j];
 
-        if(i==10)printf("\nkernel computeDiffusion()_2 i=%i, tf_diffusability[%i]=%u,           diffusability[%i]=%u",\
+        if(i==10)printf("\nkernel computeDiffusion()_2 i=%i, tf_diffusability[%i]=%f,           diffusability[%i]=%f",\
                                                      i,      j,  fgenome.tf_diffusability[j],   j,     diffusability[j] );
     }
 
@@ -3483,12 +3495,11 @@ extern "C" __global__ void computeForce ( int pnum, bool freeze, uint frame)
         //////////////////////////////////////////////////////////////////////////
 */
         uint	j					= bonds.b[a].j;
-        float	elastic_limit     	= bonds.b[a].elastic_limit;               	// [0]current index, [1]elastic limit, [2]restlength, [3]modulus, [4]damping_coeff, [5]particle ID, [6]bond index
+        float	elastic_limit     	= bonds.b[a].elastic_limit;               	// [0]current index, [1]elastic limit, [2]restlength, [3]modulus, [4]damping_coeff, [5]particle ID, [6]strain_sq_integrator, [7]strain_integrator
         float	restlength			= bonds.b[a].restlength;
         float	modulus           	= bonds.b[a].modulus;
         float	damping_coeff     	= bonds.b[a].damping_coeff;
         uint	other_particle_ID 	= bonds.b[a].other_particle_ID;
-        uint	bondIndex         	= bonds.b[a].bondIndex;
 
         if(j>=pnum || restlength<0.000000001){hide = true; continue;} else hide = false; // ensures masking printf below.
 /*
@@ -3507,7 +3518,8 @@ extern "C" __global__ void computeForce ( int pnum, bool freeze, uint frame)
         //fbuf.bufF(FELASTIDX)[bond + / *6* /strain_sq_integrator]		= (fbuf.bufF(FELASTIDX)[bond + / *6* /strain_sq_integrator] + spring_strain*spring_strain);	// * DECAY_FACTOR;
         //fbuf.bufF(FELASTIDX)[bond + / *7* /strain_integrator] 		= (fbuf.bufF(FELASTIDX)[bond + / *7* /strain_integrator] + spring_strain);					// * DECAY_FACTOR; // spring strain integrator
 */
-		bonds.b[a].strain_integrator_								+= spring_strain;// * DECAY_FACTOR; // spring strain integrator
+		bonds.b[a].strain_integrator_								+= spring_strain;
+		bonds.b[a].strain_sq_integrator_							+= spring_strain * spring_strain;
 /*
         //bonds.b[a].strain_sq_integrator_ 		+= spring_strain*spring_strain;		// * DECAY_FACTOR;
         //bond_ptr->b[a].strain_sq_integrator_	= bonds.b[a].strain_sq_integrator_ ;
@@ -3548,7 +3560,6 @@ extern "C" __global__ void computeForce ( int pnum, bool freeze, uint frame)
         }
         if (abs_dist >= elastic_limit  && freeze==false){                       	// If (out going bond broken)  nb 'freeze'=> initializing bonds
             fbuf.bufF(FELASTIDX)[i*BOND_DATA + a*DATA_PER_BOND +2]	=0.0;			// remove broken bond by setting rest length to zero.
-            uint bondIndex_ 										= fbuf.bufI(FELASTIDX)[i*BOND_DATA + a*DATA_PER_BOND +6];
             bonds.b[a].strain_integrator_							= -abs_dist;	// ### debug data
 /*
                 //fbuf.bufI(FPARTICLEIDX)[j*BONDS_PER_PARTICLE*2 + bondIndex_+1] = UINT_MAX ;// set the reciprocal bond index to UINT_MAX, but leave the old particle ID for bond direction.
@@ -3557,6 +3568,7 @@ extern "C" __global__ void computeForce ( int pnum, bool freeze, uint frame)
 */
             bondsToFill++;
         }
+		bond_ptr->b[a].strain_sq_integrator_						= bonds.b[a].strain_sq_integrator_;
 		bond_ptr->b[a].strain_integrator_							= bonds.b[a].strain_integrator_ ;
 	}
 /*
@@ -3605,41 +3617,33 @@ extern "C" __global__ void computeForce ( int pnum, bool freeze, uint frame)
 	}
 */
 	// use search of 27 neighbourhood bins
+	float3 ipos = fbuf.bufF3(FPOS)[i];
+	pi = fbuf.bufF(FPRESS)[i];
+	float di = fbuf.bufF(FDENSITY)[i]; // 1 / density_i
 	for (c=0; c < fparam.gridAdjCnt; c++) {
 		cell = gc + fparam.gridAdj[c];
+		int gcnt = fbuf.bufI(FGRIDCNT)[cell];
+		if ( gcnt == 0 ) continue;
+		int clast = fbuf.bufI(FGRIDOFF)[cell] + gcnt;
 
-		for ( cndx = fbuf.bufI(FGRIDOFF)[cell]; cndx < fbuf.bufI(FGRIDOFF)[cell] + fbuf.bufI(FGRIDCNT)[cell]; cndx++ ) {
+		for ( cndx = fbuf.bufI(FGRIDOFF)[cell]; cndx < clast; cndx++ ) {
 
 			j = fbuf.bufI(FGRID)[ cndx ];
-			dist = ( fbuf.bufF3(FPOS)[i] - fbuf.bufF3(FPOS)[ j ] );		// dist in cm
+			dist = ( ipos - fbuf.bufF3(FPOS)[ j ] );		// dist in sim units
 			dsq = (dist.x*dist.x + dist.y*dist.y + dist.z*dist.z);
 
-			if ( dsq < fparam.rd2 && dsq > 0) {
+			if ( dsq < fparam.rd2 && dsq > 0.0f) {
 				dsq = sqrt(dsq * fparam.d2);
-				pi = (fbuf.bufF(FPRESS)[i] - fparam.prest_dens ) * fparam.pintstiff;
-				pj = (fbuf.bufF(FPRESS)[j] - fparam.prest_dens ) * fparam.pintstiff;
-				pterm = fparam.sim_scale * -0.5f * (fparam.psmoothradius-dsq) * fparam.spikykern * ( pi + pj ) / dsq;
-				force += ( pterm * dist + fparam.vterm * ( fbuf.bufF3(FVEVAL)[ j ] - fbuf.bufF3(FVEVAL)[i] )) * (fparam.psmoothradius-dsq) / (fbuf.bufF(FPRESS)[i] * fbuf.bufF(FPRESS)[ j ] );
+				float h_minus_r = fparam.psmoothradius - dsq;
+				pj = fbuf.bufF(FPRESS)[j];
+				pterm = fparam.psimscale * -0.5f * h_minus_r * fparam.spikykern * ( pi + pj ) / dsq;
+				force += ( pterm * dist + fparam.vterm * ( fbuf.bufF3(FVEVAL)[ j ] - pvel )) * h_minus_r * (di * fbuf.bufF(FDENSITY)[ j ]);
 			}
 		}
 	}
-/*
-    // if(fparam.debug >0  && long_bonds==true / * i==uint(pnum/2) * / / * && fbuf.bufF(FEPIGEN)[i +  12*fparam.maxPoints] * / ) {                              // if "external actuation" particle
-    //     fluid_force_sum *= fparam.pmass;
-    //     printf("\nComputeForce 2: i=,%u,   fluid_force_sum=(,\t%f,\t%f,\t%f,\t) \n\t\t\t force=(,\t%f,\t%f,\t%f,\t) ",
-    //            i, fluid_force_sum.x, fluid_force_sum.y, fluid_force_sum.z,   force.x, force.y, force.z );
-    // }
-    //printf(".\n");
-    //__syncthreads();
-    //if (fparam.debug>2)printf("\ni=%u, bond_dsq=(%f,%f,%f,%f,%f,%f),",i,bond_dsq[0],bond_dsq[1],bond_dsq[2],bond_dsq[3],bond_dsq[4],bond_dsq[5]);
-*//*
-	//__syncthreads();   // when is this needed ? ############						// ### TODO this is what makes mine slow ! Need a better way, eg.save bond forces and have another kernel to sum them.
-    //atomicAdd(&fbuf.bufF3(FFORCE)[ i ].x, force.x);                                 // atomicAdd req due to other particles contributing forces via incomming bonds.
-    //atomicAdd(&fbuf.bufF3(FFORCE)[ i ].y, force.y);                                 // NB need to reset FFORCE to zero in  CountingSortFull(..)
-    //atomicAdd(&fbuf.bufF3(FFORCE)[ i ].z, force.z);                                 // temporary hack, ? better to write a float3 atomicAdd using atomicCAS ?  ########
-	//atomicAdd(&fbuf.bufF3(FFORCE)[ i ], force);
-*/
-    fbuf.bufF3(FFORCE)[ i ]	+=	force;
+	atomicAdd(&fbuf.bufF3(FFORCE)[ i ].x, force.x);
+	atomicAdd(&fbuf.bufF3(FFORCE)[ i ].y, force.y);
+	atomicAdd(&fbuf.bufF3(FFORCE)[ i ].z, force.z);
 }                                                                                   // end computeForce (..)
 
 
