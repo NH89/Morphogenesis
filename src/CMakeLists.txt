@@ -294,6 +294,39 @@ install(TARGETS fluid_systemPTX make_demo make_demo2 make_clock_wavefront_hox_de
    )
 install(EXPORT fluid_systemPTX DESTINATION lib/fluid_systemPTX)
 
+# ---------------------------------------------------------------------------
+# Layer 1: SoftMatterCore (Portable SPMP Physics — zero VTK / zero GRN deps)
+# ---------------------------------------------------------------------------
+enable_testing()
+
+add_library(soft_matter_core STATIC
+    soft_matter/sm_types.h
+    soft_matter/sm_kernels.h
+    soft_matter/sm_buffers.h
+    soft_matter/sm_solver.h
+    soft_matter/sm_cpu_ref.cpp
+    soft_matter/sm_cuda.cu
+)
+target_include_directories(soft_matter_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/soft_matter)
+target_link_libraries(soft_matter_core PUBLIC CUDA::cudart)
+
+add_executable(test_sm_parity soft_matter/tests/test_sm_parity.cpp)
+target_link_libraries(test_sm_parity PRIVATE soft_matter_core)
+add_test(NAME sm_phase0_cpu COMMAND test_sm_parity --cpu-only)
+
+add_executable(test_sm_phase1 soft_matter/tests/test_sm_phase1.cpp)
+target_link_libraries(test_sm_phase1 PRIVATE soft_matter_core)
+add_test(NAME sm_phase1_cpu COMMAND test_sm_phase1 --cpu-only)
+
+add_executable(test_sm_phase2 soft_matter/tests/test_sm_phase2.cpp)
+target_link_libraries(test_sm_phase2 PRIVATE soft_matter_core)
+add_test(NAME sm_phase2_cpu COMMAND test_sm_phase2 --cpu-only)
+
+install(TARGETS soft_matter_core test_sm_parity test_sm_phase1 test_sm_phase2
+    RUNTIME DESTINATION bin
+    ARCHIVE DESTINATION lib
+)
+
 #set(ENV{MORPHOGENESIS_HOME} ${CMAKE_INSTALL_PREFIX})
 #set(ENV_CMD "export MORPHOGENESIS_HOME=\"${CMAKE_INSTALL_PREFIX}\"")
 #execute_process(COMMAND export MORPHOGENESIS_HOME=/home/nick/apps/morphogenesis/0.1.1) 
