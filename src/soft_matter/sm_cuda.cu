@@ -821,9 +821,13 @@ __global__ void k_compute_forces(
                                     if (vt > 1e-12f) {
                                         const float mu_s = sqrtf(sm_max(mati.friction_static * matj.friction_static, 0.0f));
                                         const float mu_d = sqrtf(sm_max(mati.friction_dynamic * matj.friction_dynamic, 0.0f));
-                                        const float v_stict = 1.0e-3f;
-                                        const float m_eff = (mi * mj) / sm_max(mi + mj, 1e-12f);
-                                        const float ft = (vt < v_stict) ? sm_min(mu_s * fn, (m_eff / safe_dt) * vt) : (mu_d * fn);
+                                        const float v_stict = 2.0e-3f;
+                                        const bool j_fixed = (mbfj.w & PFLAG_FIXED) != 0;
+                                        const float m_eff = j_fixed ? mi : ((mi * mj) / sm_max(mi + mj, 1e-12f));
+                                        const float max_arrest = 0.25f * (m_eff / safe_dt) * vt;
+                                        const float ft = (vt < v_stict)
+                                            ? sm_min(mu_s * fn, max_arrest)
+                                            : sm_min(mu_d * fn, max_arrest);
                                         const float scale = -ft / vt;
                                         fx += scale * vtx;
                                         fy += scale * vty;

@@ -9,7 +9,7 @@ cmake_minimum_required(VERSION 3.20)
 Project(Morphogenesis LANGUAGES C CXX CUDA)
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
-  set(CMAKE_INSTALL_PREFIX "~/apps/morphogenesis/0.1.1" CACHE PATH "..." FORCE)
+  set(CMAKE_INSTALL_PREFIX "~/apps/morphogenesis/0.2.1" CACHE PATH "..." FORCE)
 endif()
 
 find_package(CUDAToolkit REQUIRED)
@@ -322,7 +322,10 @@ add_executable(test_sm_phase2 soft_matter/tests/test_sm_phase2.cpp)
 target_link_libraries(test_sm_phase2 PRIVATE soft_matter_core)
 add_test(NAME sm_phase2_cpu COMMAND test_sm_phase2 --cpu-only)
 
-install(TARGETS soft_matter_core test_sm_parity test_sm_phase1 test_sm_phase2
+add_executable(sm_demo_suite soft_matter/demos/sm_demo_suite.cpp)
+target_link_libraries(sm_demo_suite PRIVATE soft_matter_core)
+
+install(TARGETS soft_matter_core test_sm_parity test_sm_phase1 test_sm_phase2 sm_demo_suite
     RUNTIME DESTINATION bin
     ARCHIVE DESTINATION lib
 )

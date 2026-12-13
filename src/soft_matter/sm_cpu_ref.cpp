@@ -1027,14 +1027,13 @@ void SoftMatterSolver::cpu_compute_forces(float dt) {
                                         if (vt > 1e-12f) {
                                             const float mu_s = std::sqrt(sm_max(mati.friction_static * matj.friction_static, 0.0f));
                                             const float mu_d = std::sqrt(sm_max(mati.friction_dynamic * matj.friction_dynamic, 0.0f));
-                                            const float v_stict = 1.0e-3f;
-                                            const float m_eff = (mi * mj) / sm_max(mi + mj, 1e-12f);
-                                            float ft = 0.0f;
-                                            if (vt < v_stict) {
-                                                ft = sm_min(mu_s * fn, (m_eff / safe_dt) * vt);
-                                            } else {
-                                                ft = mu_d * fn;
-                                            }
+                                            const float v_stict = 2.0e-3f;
+                                            const bool j_fixed = (mbfj.w & PFLAG_FIXED) != 0;
+                                            const float m_eff = j_fixed ? mi : ((mi * mj) / sm_max(mi + mj, 1e-12f));
+                                            const float max_arrest = 0.25f * (m_eff / safe_dt) * vt;
+                                            const float ft = (vt < v_stict)
+                                                ? sm_min(mu_s * fn, max_arrest)
+                                                : sm_min(mu_d * fn, max_arrest);
                                             const float scale = -ft / vt;
                                             fx += scale * vtx;
                                             fy += scale * vty;
@@ -1428,17 +1427,52 @@ SoftMatterStats SoftMatterSolver::compute_stats() const {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-Dependency ASCII VTK XML PolyData (.vtp) Exporter
+// Zero-Dependency ASCII VTK XML PolyData (.vtp) Exporter (Particles + Bonds)
 // ---------------------------------------------------------------------------
 bool SoftMatterSolver::export_vtp(const std::string& path) const {
     std::ofstream out(path);
     if (!out.is_open()) return false;
 
     const uint32_t N = host_.active_count;
+    const bool has_bonds  = (host_.feature_flags & FEAT_FIBROUS_SOLIDS) != 0;
+    const bool has_deform = (host_.feature_flags & FEAT_PERMANENT_DEFORM) != 0;
+
+    // Collect undirected intact bonds (i < j) for <Lines> rendering in ParaView
+    struct BondLine {
+        uint32_t i, j;
+        uint32_t btype;
+        float    strain;
+        float    damage;
+    };
+    std::vector<BondLine> lines;
+    if (has_bonds) {
+        const uint32_t K = host_.max_bonds_per_particle;
+        lines.reserve(static_cast<size_t>(N) * 4);
+        for (uint32_t i = 0; i < N; ++i) {
+            const Float4 pi = host_.pos_h[i];
+            const size_t base = static_cast<size_t>(i) * K;
+            for (uint32_t b = 0; b < K; ++b) {
+                const uint32_t j = host_.bond_partner[base + b];
+                if (j == INVALID_INDEX || j >= N || j <= i) continue;
+                const uint32_t tf = host_.bond_type_flags[base + b];
+                if (!(tf & BFLAG_INTACT)) continue;
+                const float L0 = host_.bond_restlen[base + b];
+                const Float4 pj = host_.pos_h[j];
+                const float dx = pj.x - pi.x, dy = pj.y - pi.y, dz = pj.z - pi.z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const float strain = (L0 > 1e-12f) ? ((dist - L0) / L0) : 0.0f;
+                const float dmg = has_deform ? host_.bond_damage[base + b] : 0.0f;
+                lines.push_back(BondLine{i, j, get_bond_type(tf), strain, dmg});
+            }
+        }
+    }
+
+    const uint32_t M = static_cast<uint32_t>(lines.size());
     out << "<?xml version=\"1.0\"?>\n";
     out << "<VTKFile type=\"PolyData\" version=\"0.1\" byte_order=\"LittleEndian\">\n";
     out << "  <PolyData>\n";
-    out << "    <Piece NumberOfPoints=\"" << N << "\" NumberOfVerts=\"" << N << "\" NumberOfLines=\"0\" NumberOfStrips=\"0\" NumberOfPolys=\"0\">\n";
+    out << "    <Piece NumberOfPoints=\"" << N << "\" NumberOfVerts=\"" << N
+        << "\" NumberOfLines=\"" << M << "\" NumberOfStrips=\"0\" NumberOfPolys=\"0\">\n";
 
     out << "      <Points>\n";
     out << "        <DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"ascii\">\n";
@@ -1458,6 +1492,17 @@ bool SoftMatterSolver::export_vtp(const std::string& path) const {
     out << "\n        </DataArray>\n";
     out << "      </Verts>\n";
 
+    if (M > 0) {
+        out << "      <Lines>\n";
+        out << "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n";
+        for (const auto& ln : lines) out << ln.i << " " << ln.j << " ";
+        out << "\n        </DataArray>\n";
+        out << "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n";
+        for (uint32_t k = 0; k < M; ++k) out << 2 * (k + 1) << " ";
+        out << "\n        </DataArray>\n";
+        out << "      </Lines>\n";
+    }
+
     out << "      <PointData>\n";
     out << "        <DataArray type=\"Float32\" Name=\"Velocity\" NumberOfComponents=\"3\" format=\"ascii\">\n";
     for (uint32_t i = 0; i < N; ++i) {
@@ -1465,12 +1510,23 @@ bool SoftMatterSolver::export_vtp(const std::string& path) const {
     }
     out << "        </DataArray>\n";
 
+    out << "        <DataArray type=\"Float32\" Name=\"Speed\" format=\"ascii\">\n";
+    for (uint32_t i = 0; i < N; ++i) {
+        const Float4 v = host_.vel_mass[i];
+        out << std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z) << " ";
+    }
+    out << "\n        </DataArray>\n";
+
     out << "        <DataArray type=\"Float32\" Name=\"Density\" format=\"ascii\">\n";
     for (uint32_t i = 0; i < N; ++i) out << host_.force_density[i].w << " ";
     out << "\n        </DataArray>\n";
 
     out << "        <DataArray type=\"Float32\" Name=\"Pressure\" format=\"ascii\">\n";
     for (uint32_t i = 0; i < N; ++i) out << host_.pressure_visc[i].x << " ";
+    out << "\n        </DataArray>\n";
+
+    out << "        <DataArray type=\"Float32\" Name=\"Viscosity\" format=\"ascii\">\n";
+    for (uint32_t i = 0; i < N; ++i) out << host_.pressure_visc[i].y << " ";
     out << "\n        </DataArray>\n";
 
     out << "        <DataArray type=\"UInt32\" Name=\"MaterialID\" format=\"ascii\">\n";
@@ -1481,6 +1537,26 @@ bool SoftMatterSolver::export_vtp(const std::string& path) const {
     for (uint32_t i = 0; i < N; ++i) out << host_.mat_body_flags[i].y << " ";
     out << "\n        </DataArray>\n";
 
+    out << "        <DataArray type=\"UInt32\" Name=\"ParticleFlags\" format=\"ascii\">\n";
+    for (uint32_t i = 0; i < N; ++i) out << host_.mat_body_flags[i].w << " ";
+    out << "\n        </DataArray>\n";
+
+    out << "        <DataArray type=\"UInt32\" Name=\"ParticleID\" format=\"ascii\">\n";
+    for (uint32_t i = 0; i < N; ++i) out << host_.particle_id[i] << " ";
+    out << "\n        </DataArray>\n";
+
+    if (host_.feature_flags & FEAT_NON_NEWTONIAN) {
+        out << "        <DataArray type=\"Float32\" Name=\"ShearRate\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.shear_rate[i] << " ";
+        out << "\n        </DataArray>\n";
+    }
+    if (host_.feature_flags & FEAT_SURFACE_TENSION) {
+        out << "        <DataArray type=\"Float32\" Name=\"SurfaceNormal\" NumberOfComponents=\"3\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) {
+            out << host_.surface_normal[i].x << " " << host_.surface_normal[i].y << " " << host_.surface_normal[i].z << "\n";
+        }
+        out << "        </DataArray>\n";
+    }
     if (host_.feature_flags & FEAT_STATE_DIFFUSION) {
         out << "        <DataArray type=\"Float32\" Name=\"Temperature_K\" format=\"ascii\">\n";
         for (uint32_t i = 0; i < N; ++i) {
@@ -1495,7 +1571,60 @@ bool SoftMatterSolver::export_vtp(const std::string& path) const {
             out << "\n        </DataArray>\n";
         }
     }
+    if (host_.feature_flags & FEAT_PHASE_CHANGE) {
+        out << "        <DataArray type=\"Float32\" Name=\"PhaseState\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.phase_latent[i].x << " ";
+        out << "\n        </DataArray>\n";
+        out << "        <DataArray type=\"Float32\" Name=\"MeltProgress\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.phase_latent[i].z << " ";
+        out << "\n        </DataArray>\n";
+    }
+    if (host_.feature_flags & FEAT_ACTIVE_BEHAVIOUR) {
+        out << "        <DataArray type=\"Float32\" Name=\"Activation\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.active_react[i].x << " ";
+        out << "\n        </DataArray>\n";
+        out << "        <DataArray type=\"Float32\" Name=\"ReactionProgress\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.active_react[i].y << " ";
+        out << "\n        </DataArray>\n";
+        out << "        <DataArray type=\"Float32\" Name=\"FuelRemaining\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.active_react[i].z << " ";
+        out << "\n        </DataArray>\n";
+        out << "        <DataArray type=\"UInt8\" Name=\"AlbedoRGB\" NumberOfComponents=\"3\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) {
+            const Float4 c = host_.optical_brdf[i];
+            const int r = static_cast<int>(sm_clamp(c.x * 255.0f, 0.0f, 255.0f));
+            const int g = static_cast<int>(sm_clamp(c.y * 255.0f, 0.0f, 255.0f));
+            const int b = static_cast<int>(sm_clamp(c.z * 255.0f, 0.0f, 255.0f));
+            out << r << " " << g << " " << b << "\n";
+        }
+        out << "        </DataArray>\n";
+    }
     out << "      </PointData>\n";
+
+    if (M > 0) {
+        out << "      <CellData>\n";
+        out << "        <DataArray type=\"UInt8\" Name=\"IsBond\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << "0 ";
+        for (uint32_t k = 0; k < M; ++k) out << "1 ";
+        out << "\n        </DataArray>\n";
+
+        out << "        <DataArray type=\"UInt32\" Name=\"BondType\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << "0 ";
+        for (const auto& ln : lines) out << ln.btype << " ";
+        out << "\n        </DataArray>\n";
+
+        out << "        <DataArray type=\"Float32\" Name=\"BondStrain\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << "0 ";
+        for (const auto& ln : lines) out << ln.strain << " ";
+        out << "\n        </DataArray>\n";
+
+        out << "        <DataArray type=\"Float32\" Name=\"BondDamage\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << "0 ";
+        for (const auto& ln : lines) out << ln.damage << " ";
+        out << "\n        </DataArray>\n";
+        out << "      </CellData>\n";
+    }
+
     out << "    </Piece>\n";
     out << "  </PolyData>\n";
     out << "</VTKFile>\n";
