@@ -304,7 +304,9 @@ add_library(soft_matter_core STATIC
     soft_matter/sm_kernels.h
     soft_matter/sm_buffers.h
     soft_matter/sm_solver.h
+    soft_matter/sm_health.h
     soft_matter/sm_cpu_ref.cpp
+    soft_matter/sm_health.cpp
     soft_matter/sm_cuda.cu
 )
 target_include_directories(soft_matter_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/soft_matter)
@@ -322,10 +324,14 @@ add_executable(test_sm_phase2 soft_matter/tests/test_sm_phase2.cpp)
 target_link_libraries(test_sm_phase2 PRIVATE soft_matter_core)
 add_test(NAME sm_phase2_cpu COMMAND test_sm_phase2 --cpu-only)
 
+add_executable(test_sm_health soft_matter/tests/test_sm_health.cpp)
+target_link_libraries(test_sm_health PRIVATE soft_matter_core)
+add_test(NAME sm_health_cpu COMMAND test_sm_health)
+
 add_executable(sm_demo_suite soft_matter/demos/sm_demo_suite.cpp)
 target_link_libraries(sm_demo_suite PRIVATE soft_matter_core)
 
-install(TARGETS soft_matter_core test_sm_parity test_sm_phase1 test_sm_phase2 sm_demo_suite
+install(TARGETS soft_matter_core test_sm_parity test_sm_phase1 test_sm_phase2 test_sm_health sm_demo_suite
     RUNTIME DESTINATION bin
     ARCHIVE DESTINATION lib
 )

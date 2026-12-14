@@ -1,4 +1,5 @@
 #include "sm_solver.h"
+#include "sm_health.h"
 #include "sm_kernels.h"
 
 #include <chrono>
@@ -73,14 +74,16 @@ void export_blade_vtp(const std::string& path, const CuttingBladeDesc& b) {
         << "</VTKFile>\n";
 }
 
-// Helper: add 3D bonded lattice block (returns base index)
+// Helper: add 3D bonded lattice block with optional distinct X-fibre vs transverse/diagonal matrix bond type
 uint32_t add_bonded_block(SoftMatterSolver& s,
                           float x0, float y0, float z0,
                           int nx, int ny, int nz, float dx, float h, float mass,
                           uint32_t mat_id, uint32_t body_id, uint32_t surf_id,
                           float k_axial, float k_diag, float limit_strain, float damping,
-                          uint32_t bond_type,
-                          uint32_t base_flags = PFLAG_ACTIVE) {
+                          uint32_t bond_type_x,
+                          uint32_t base_flags = PFLAG_ACTIVE,
+                          uint32_t bond_type_yz_diag = INVALID_INDEX) {
+    const uint32_t mat_btype = (bond_type_yz_diag == INVALID_INDEX) ? bond_type_x : bond_type_yz_diag;
     const uint32_t base = s.active_count();
     auto idx3 = [&](int x, int y, int z) {
         return base + static_cast<uint32_t>((z * ny + y) * nx + x);
@@ -96,22 +99,69 @@ uint32_t add_bonded_block(SoftMatterSolver& s,
         for (int iy = 0; iy < ny; ++iy) {
             for (int ix = 0; ix < nx; ++ix) {
                 const uint32_t a = idx3(ix, iy, iz);
-                if (ix + 1 < nx) s.add_symmetric_bond(a, idx3(ix + 1, iy, iz), dx, k_axial, limit_strain, damping, bond_type);
-                if (iy + 1 < ny) s.add_symmetric_bond(a, idx3(ix, iy + 1, iz), dx, k_axial, limit_strain, damping, bond_type);
-                if (iz + 1 < nz) s.add_symmetric_bond(a, idx3(ix, iy, iz + 1), dx, k_axial, limit_strain, damping, bond_type);
+                if (ix + 1 < nx) s.add_symmetric_bond(a, idx3(ix + 1, iy, iz), dx, k_axial, limit_strain, damping, bond_type_x);
+                if (iy + 1 < ny) s.add_symmetric_bond(a, idx3(ix, iy + 1, iz), dx, k_axial, 2.0f, damping, mat_btype);
+                if (iz + 1 < nz) s.add_symmetric_bond(a, idx3(ix, iy, iz + 1), dx, k_axial, 2.0f, damping, mat_btype);
                 if (k_diag > 0.0f) {
+                    const uint32_t xdiag_btype = (bond_type_x == BOND_BRITTLE || bond_type_x == BOND_DUCTILE_FIBRE)
+                        ? bond_type_x : mat_btype;
+                    const float xdiag_lim = (xdiag_btype == bond_type_x) ? limit_strain : 2.0f;
                     if (ix + 1 < nx && iy + 1 < ny)
-                        s.add_symmetric_bond(a, idx3(ix + 1, iy + 1, iz), diag_len, k_diag, limit_strain, damping * 0.5f, bond_type);
+                        s.add_symmetric_bond(a, idx3(ix + 1, iy + 1, iz), diag_len, k_diag, xdiag_lim, damping * 0.5f, xdiag_btype);
                     if (ix + 1 < nx && iz + 1 < nz)
-                        s.add_symmetric_bond(a, idx3(ix + 1, iy, iz + 1), diag_len, k_diag, limit_strain, damping * 0.5f, bond_type);
+                        s.add_symmetric_bond(a, idx3(ix + 1, iy, iz + 1), diag_len, k_diag, xdiag_lim, damping * 0.5f, xdiag_btype);
                     if (iy + 1 < ny && iz + 1 < nz)
-                        s.add_symmetric_bond(a, idx3(ix, iy + 1, iz + 1), diag_len, k_diag, limit_strain, damping * 0.5f, bond_type);
+                        s.add_symmetric_bond(a, idx3(ix, iy + 1, iz + 1), diag_len, k_diag, 2.0f, damping * 0.5f, mat_btype);
                 }
             }
         }
     }
     return base;
 }
+
+struct DemoHealthTracker {
+    HealthMonitor monitor;
+    HealthThresholds thresh;
+    int unhealthy_frames = 0;
+    float worst_speed = 0.0f;
+    float worst_min_nn = 1e9f;
+    float worst_rho = 0.0f;
+    uint32_t max_inv_triads = 0;
+    uint32_t max_crossed = 0;
+    std::string first_issue;
+
+    void init(const SoftMatterSolver& s, float dx, const HealthThresholds& th = HealthThresholds{}) {
+        thresh = th;
+        monitor.capture_reference(s, dx);
+    }
+
+    void check_frame(const SoftMatterSolver& s, float dt, int frame) {
+        const HealthReport r = monitor.check(s, dt, thresh);
+        if (r.max_speed > worst_speed) worst_speed = r.max_speed;
+        if (r.min_nn_ratio < worst_min_nn) worst_min_nn = r.min_nn_ratio;
+        if (r.max_density_ratio > worst_rho) worst_rho = r.max_density_ratio;
+        if (r.inverted_triads > max_inv_triads) max_inv_triads = r.inverted_triads;
+        if (r.crossed_bond_pairs > max_crossed) max_crossed = r.crossed_bond_pairs;
+        if (!r.healthy()) {
+            unhealthy_frames++;
+            if (first_issue.empty()) {
+                first_issue = "frame " + std::to_string(frame) + ": " + r.summary();
+            }
+        }
+    }
+
+    bool print_and_ok() const {
+        std::printf("  Health: %s | vmax=%.2f m/s, min_nn=%.2fx, max_rho=%.2fx, inv_triads=%u, crossed=%u\n",
+                    unhealthy_frames == 0 ? "PASS" : "FAIL",
+                    worst_speed, worst_min_nn, worst_rho, max_inv_triads, max_crossed);
+        if (!first_issue.empty()) {
+            std::printf("    First alert -> %s\n", first_issue.c_str());
+        }
+        return unhealthy_frames == 0;
+    }
+};
+
+int g_health_failures = 0;
 
 // ===========================================================================
 // Demo 1: 3D Dam Break (Wendland C2 SPH Fluid + Surface Tension)
@@ -122,9 +172,9 @@ void demo_dam_break(const fs::path& out_root, Backend backend) {
 
     MaterialPalette pal{};
     pal.mats[0] = make_default_water();
-    pal.mats[0].viscosity = 0.015f;
-    pal.mats[0].eos_stiffness = 1.5e4f;
-    pal.mats[0].surface_tension = 0.08f;
+    pal.mats[0].viscosity = 0.02f;
+    pal.mats[0].eos_stiffness = 3.0e4f;
+    pal.mats[0].surface_tension = 0.05f;
     pal.count = 1;
 
     const float dx = 0.006f;
@@ -151,19 +201,22 @@ void demo_dam_break(const fs::path& out_root, Backend backend) {
                 s.add_particle(margin + ix * dx, margin + iy * dx, margin + iz * dx,
                                0, 0, 0, m, h, 0, 0, 0, PFLAG_ACTIVE | PFLAG_FLUID_PHASE);
 
+    DemoHealthTracker ht; ht.init(s, dx);
     s.upload_to_device();
-    const float dt = 1.5e-4f;
+    const float dt = 1.0e-4f;
     const int n_frames = 70;
-    const int substeps = 40; // 6 ms/frame -> 0.42 s total
+    const int substeps = 50; // 5 ms/frame -> 0.35 s total
     for (int f = 0; f <= n_frames; ++f) {
         if (f > 0) {
             for (int k = 0; k < substeps; ++k) s.step(dt);
         }
         s.download_to_host();
+        ht.check_frame(s, dt, f);
         s.export_vtp(pvd.next_frame_path(f, f * substeps * dt));
     }
     pvd.write_pvd();
     std::printf("  Wrote %d frames (%u particles) -> %s\n", n_frames + 1, s.active_count(), (pvd.dir / "01_dam_break.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
 }
 
 // ===========================================================================
@@ -176,6 +229,7 @@ void demo_tap_and_drain(const fs::path& out_root, Backend backend) {
     MaterialPalette pal{};
     pal.mats[0] = make_default_water();
     pal.mats[0].viscosity = 0.02f;
+    pal.mats[0].eos_stiffness = 3.0e4f;
     pal.mats[0].thermal_conductivity = 1.5e4f;
     pal.count = 1;
 
@@ -206,10 +260,10 @@ void demo_tap_and_drain(const fs::path& out_root, Backend backend) {
                 s.set_state_channel(idx, CHAN_TEMPERATURE, 285.0f);
             }
 
-    // Overhead hot water tap (345 K) pouring down from y=0.16
+    // Overhead hot water tap (345 K) matched to nozzle flux capacity (no inlet overpacking!)
     EmitterDesc tap{};
-    tap.pos_radius       = Float4{0.08f, 0.16f, 0.08f, 0.012f};
-    tap.vel_rate         = Float4{0.0f, -0.7f, 0.0f, 3500.0f};
+    tap.pos_radius       = Float4{0.08f, 0.16f, 0.08f, 0.016f};
+    tap.vel_rate         = Float4{0.0f, -0.9f, 0.0f, 1100.0f};
     tap.dir_temp         = Float4{0.0f, -1.0f, 0.0f, 345.0f};
     tap.mat_body_active  = Uint4{0u, 0u, 1u, 0u};
     tap.mass_h_moist_acc = Float4{m, h, 1.0f, 0.0f};
@@ -222,15 +276,19 @@ void demo_tap_and_drain(const fs::path& out_root, Backend backend) {
     drain.flags_pad = Uint4{1u, INVALID_INDEX, 0u, 0u};
     s.add_sink(drain);
 
+    DemoHealthTracker ht;
+    HealthThresholds th{}; th.min_nn_ratio = 0.30f; // allow brief jet-impact compression
+    ht.init(s, dx, th);
     s.upload_to_device();
-    const float dt = 1.5e-4f;
+    const float dt = 1.0e-4f;
     const int n_frames = 70;
-    const int substeps = 40;
+    const int substeps = 50;
     for (int f = 0; f <= n_frames; ++f) {
         if (f > 0) {
             for (int k = 0; k < substeps; ++k) s.step(dt);
         }
         s.download_to_host();
+        ht.check_frame(s, dt, f);
         s.export_vtp(pvd.next_frame_path(f, f * substeps * dt));
     }
     pvd.write_pvd();
@@ -238,6 +296,7 @@ void demo_tap_and_drain(const fs::path& out_root, Backend backend) {
     std::printf("  Wrote %d frames (emitted=%llu, sunk=%llu, active=%u) -> %s\n",
                 n_frames + 1, (unsigned long long)st.emitted_count, (unsigned long long)st.sunk_count,
                 st.active_particles, (pvd.dir / "02_tap_and_drain.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
 }
 
 // ===========================================================================
@@ -250,18 +309,20 @@ void demo_droplet_wetting(const fs::path& out_root, Backend backend) {
     MaterialPalette pal{};
     // Material 0: hydrophobic droplet (strong surface tension, zero wall adhesion)
     pal.mats[0] = make_default_water();
-    pal.mats[0].surface_tension = 2.5f;
+    pal.mats[0].eos_stiffness = 3.0e4f;
+    pal.mats[0].surface_tension = 1.6f;
     pal.mats[0].wall_adhesion = 0.0f;
     pal.mats[0].viscosity = 0.04f;
     // Material 1: hydrophilic droplet (strong wetting floor adhesion)
     pal.mats[1] = make_default_water();
-    pal.mats[1].surface_tension = 0.3f;
+    pal.mats[1].eos_stiffness = 3.0e4f;
+    pal.mats[1].surface_tension = 0.25f;
     pal.mats[1].wall_adhesion = 55.0f;
     pal.mats[1].viscosity = 0.04f;
     pal.count = 2;
 
     const float dx = 0.005f;
-    const float h  = 2.3f * dx;
+    const float h  = 2.2f * dx;
     const float m  = 1000.0f * dx * dx * dx;
 
     SolverConfig cfg{};
@@ -292,6 +353,7 @@ void demo_droplet_wetting(const fs::path& out_root, Backend backend) {
                 s.add_particle(0.115f + ix * dx, margin + 0.002f + iy * dx, 0.035f + iz * dx,
                                0, 0, 0, m, h, 1, 1, 1, PFLAG_ACTIVE | PFLAG_FLUID_PHASE);
 
+    DemoHealthTracker ht; ht.init(s, dx);
     s.upload_to_device();
     const float dt = 1.0e-4f;
     const int n_frames = 60;
@@ -301,10 +363,12 @@ void demo_droplet_wetting(const fs::path& out_root, Backend backend) {
             for (int k = 0; k < substeps; ++k) s.step(dt);
         }
         s.download_to_host();
+        ht.check_frame(s, dt, f);
         s.export_vtp(pvd.next_frame_path(f, f * substeps * dt));
     }
     pvd.write_pvd();
     std::printf("  Wrote %d frames (%u particles) -> %s\n", n_frames + 1, s.active_count(), (pvd.dir / "03_droplet_wetting.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
 }
 
 // ===========================================================================
@@ -368,6 +432,7 @@ void demo_incline_friction(const fs::path& out_root, Backend backend) {
     // Block 2 (synovial low friction, z = 0.074..0.092): SLIDES rapidly down ramp and rebounds off bumper!
     add_bonded_block(s, 0.04f, 0.02f + dc, 0.074f, 5, 4, 4, dx, h, m, 2, 2, 2, 800.0f, 400.0f, 0.5f, 0.5f, BOND_ISOTROPIC_ELASTIC);
 
+    DemoHealthTracker ht; ht.init(s, dx);
     s.upload_to_device();
     const float dt = 1.0e-4f;
     const int n_frames = 85;
@@ -377,10 +442,12 @@ void demo_incline_friction(const fs::path& out_root, Backend backend) {
             for (int k = 0; k < substeps; ++k) s.step(dt);
         }
         s.download_to_host();
+        ht.check_frame(s, dt, f);
         s.export_vtp(pvd.next_frame_path(f, f * substeps * dt));
     }
     pvd.write_pvd();
     std::printf("  Wrote %d frames (%u particles) -> %s\n", n_frames + 1, s.active_count(), (pvd.dir / "04_incline_friction.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
 }
 
 // ===========================================================================
@@ -421,6 +488,7 @@ void demo_scalpel_cut(const fs::path& out_root, Backend backend) {
             s.host().mat_body_flags[i].w |= PFLAG_FIXED;
         }
     }
+    DemoHealthTracker ht; ht.init(s, dx);
     s.upload_to_device();
 
     const float cut_x = 0.05f + 4.5f * dx;
@@ -463,6 +531,7 @@ void demo_scalpel_cut(const fs::path& out_root, Backend backend) {
             }
         }
         s.download_to_host();
+        ht.check_frame(s, dt, f);
         const double t_s = f * substeps * dt;
         s.export_vtp(pvd.next_frame_path(f, t_s));
         const std::string bfile = blade_pvd.next_frame_path(f, t_s, "blade_");
@@ -474,6 +543,7 @@ void demo_scalpel_cut(const fs::path& out_root, Backend backend) {
     const auto st = s.compute_stats();
     std::printf("  Wrote %d frames (intact=%u, broken=%u) -> %s\n",
                 n_frames + 1, st.intact_bonds, st.broken_bonds, (pvd.dir / "05_scalpel_cut.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
 }
 
 // ===========================================================================
@@ -499,13 +569,14 @@ void demo_plastic_and_tear(const fs::path& out_root, Backend backend) {
     pal.count = 3;
 
     const float dx = 0.006f;
-    const float h  = 0.012f;
+    const float h  = 2.1f * dx;
     const float m  = 1200.0f * dx * dx * dx;
 
     SolverConfig cfg{};
     cfg.backend = backend;
     cfg.max_particles = 2048;
-    cfg.feature_flags = FEAT_FIBROUS_SOLIDS | FEAT_PERMANENT_DEFORM;
+    // Weakly compressible SPH matrix + anisotropic fibrous bonds + permanent deformation
+    cfg.feature_flags = FEAT_FLUID_SPH | FEAT_FIBROUS_SOLIDS | FEAT_PERMANENT_DEFORM;
     cfg.domain_min = Float4{0, 0, 0, 0};
     cfg.domain_max = Float4{0.20f, 0.14f, 0.12f, 0};
     cfg.gravity = Float4{0, 0, 0, 0};
@@ -515,12 +586,15 @@ void demo_plastic_and_tear(const fs::path& out_root, Backend backend) {
     s.init(cfg, pal);
 
     const int nx = 12, ny = 3, nz = 3;
-    // Bar 0 (top, y=0.095): Brittle fracture
-    add_bonded_block(s, 0.03f, 0.095f, 0.04f, nx, ny, nz, dx, h, m, 0, 1, 1, 400.0f, 120.0f, 0.14f, 0.3f, BOND_BRITTLE);
-    // Bar 1 (mid, y=0.060): Ductile progressive damage tearing
-    add_bonded_block(s, 0.03f, 0.060f, 0.04f, nx, ny, nz, dx, h, m, 1, 2, 2, 400.0f, 120.0f, 0.30f, 0.3f, BOND_DUCTILE_FIBRE);
+    // Bar 0 (top, y=0.095): Brittle fracture (X bonds brittle, transverse/diag elastic matrix)
+    add_bonded_block(s, 0.03f, 0.095f, 0.04f, nx, ny, nz, dx, h, m, 0, 1, 1, 400.0f, 160.0f, 0.14f, 0.35f,
+                     BOND_BRITTLE, PFLAG_ACTIVE, BOND_ISOTROPIC_ELASTIC);
+    // Bar 1 (mid, y=0.060): Ductile progressive damage tearing (X fibres ductile J-curve, transverse/diag elastic matrix!)
+    add_bonded_block(s, 0.03f, 0.060f, 0.04f, nx, ny, nz, dx, h, m, 1, 2, 2, 400.0f, 160.0f, 0.30f, 0.35f,
+                     BOND_DUCTILE_FIBRE, PFLAG_ACTIVE, BOND_ISOTROPIC_ELASTIC);
     // Bar 2 (bot, y=0.025): Visco-plastic permanent set (stretch then release!)
-    add_bonded_block(s, 0.03f, 0.025f, 0.04f, nx, ny, nz, dx, h, m, 2, 3, 3, 400.0f, 120.0f, 2.00f, 0.3f, BOND_VISCOPLASTIC);
+    add_bonded_block(s, 0.03f, 0.025f, 0.04f, nx, ny, nz, dx, h, m, 2, 3, 3, 400.0f, 160.0f, 2.00f, 0.35f,
+                     BOND_VISCOPLASTIC, PFLAG_ACTIVE, BOND_ISOTROPIC_ELASTIC);
 
     // Fix left (ix==0) and right (ix==nx-1) clamp faces
     for (uint32_t i = 0; i < s.active_count(); ++i) {
@@ -529,6 +603,7 @@ void demo_plastic_and_tear(const fs::path& out_root, Backend backend) {
             s.host().mat_body_flags[i].w |= PFLAG_FIXED;
         }
     }
+    DemoHealthTracker ht; ht.init(s, dx);
     s.upload_to_device();
 
     const float dt = 1.0e-4f;
@@ -553,10 +628,12 @@ void demo_plastic_and_tear(const fs::path& out_root, Backend backend) {
             for (int k = 0; k < substeps; ++k) s.step(dt);
         }
         s.download_to_host();
+        ht.check_frame(s, dt, f);
         s.export_vtp(pvd.next_frame_path(f, f * substeps * dt));
     }
     pvd.write_pvd();
     std::printf("  Wrote %d frames (%u particles) -> %s\n", n_frames + 1, s.active_count(), (pvd.dir / "06_plastic_and_tear.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
 }
 
 // ===========================================================================
@@ -635,6 +712,10 @@ void demo_pcl_melt_and_boil(const fs::path& out_root, Backend backend) {
                 s.set_state_channel(w_idx, CHAN_TEMPERATURE, 360.0f);
             }
 
+    DemoHealthTracker ht;
+    HealthThresholds th{};
+    th.max_density_ratio = 1.50f; // allows thermal fluid-solid-gas boundary compression
+    ht.init(s, dx, th);
     s.upload_to_device();
     const float dt = 1.0e-4f;
     const int n_frames = 70;
@@ -644,10 +725,12 @@ void demo_pcl_melt_and_boil(const fs::path& out_root, Backend backend) {
             for (int k = 0; k < substeps; ++k) s.step(dt);
         }
         s.download_to_host();
+        ht.check_frame(s, dt, f);
         s.export_vtp(pvd.next_frame_path(f, f * substeps * dt));
     }
     pvd.write_pvd();
     std::printf("  Wrote %d frames (%u particles) -> %s\n", n_frames + 1, s.active_count(), (pvd.dir / "07_pcl_melt_and_boil.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
 }
 
 // ===========================================================================
@@ -658,12 +741,18 @@ void demo_muscle_burn_cook(const fs::path& out_root, Backend backend) {
     PvdSeries pvd; pvd.init(out_root, "08_muscle_burn_cook");
 
     MaterialPalette pal{};
-    // Mat 0: Hill-type active muscle (reddish)
+    // Mat 0: Hill-type active muscle embedded in weakly compressible sarcoplasm matrix (reddish)
+    // Weakly compressible bulk modulus K = gamma * B = 7 * 60 kPa = 420 kPa >> 65 kPa active stress!
     pal.mats[0] = make_default_solid(1060.0f, 5e5f);
-    pal.mats[0].max_active_stress = 2.5e5f;
+    pal.mats[0].eos_gamma = 7.0f;
+    pal.mats[0].eos_stiffness = 6.0e4f;
+    pal.mats[0].viscosity = 0.12f;
+    pal.mats[0].max_active_stress = 6.5e4f;
     pal.mats[0].albedo_r = 0.78f; pal.mats[0].albedo_g = 0.22f; pal.mats[0].albedo_b = 0.22f;
     // Mat 1: Combustible wood/paper strip (tan -> black charcoal)
     pal.mats[1] = make_default_solid(600.0f, 1e7f);
+    pal.mats[1].eos_gamma = 7.0f;
+    pal.mats[1].eos_stiffness = 3.0e4f;
     pal.mats[1].specific_heat = 1200.0f;
     pal.mats[1].thermal_conductivity = 2.5e4f;
     pal.mats[1].ignition_temp = 450.0f;
@@ -672,6 +761,8 @@ void demo_muscle_burn_cook(const fs::path& out_root, Backend backend) {
     pal.mats[1].albedo_r = 0.82f; pal.mats[1].albedo_g = 0.68f; pal.mats[1].albedo_b = 0.45f;
     // Mat 2: Raw food / dough slab cooking on hot skillet (cream -> golden Maillard brown)
     pal.mats[2] = make_default_solid(1050.0f, 3e4f);
+    pal.mats[2].eos_gamma = 7.0f;
+    pal.mats[2].eos_stiffness = 3.0e4f;
     pal.mats[2].specific_heat = 2000.0f;
     pal.mats[2].thermal_conductivity = 1.5e4f;
     pal.mats[2].cook_temp = 335.0f;
@@ -684,7 +775,7 @@ void demo_muscle_burn_cook(const fs::path& out_root, Backend backend) {
     pal.count = 4;
 
     const float dx = 0.007f;
-    const float h  = 0.015f;
+    const float h  = 2.15f * dx;
     const float m_musc = 1060.0f * dx * dx * dx;
     const float m_wood = 600.0f  * dx * dx * dx;
     const float m_food = 1050.0f * dx * dx * dx;
@@ -692,7 +783,8 @@ void demo_muscle_burn_cook(const fs::path& out_root, Backend backend) {
     SolverConfig cfg{};
     cfg.backend = backend;
     cfg.max_particles = 2048;
-    cfg.feature_flags = FEAT_FIBROUS_SOLIDS | FEAT_STATE_DIFFUSION | FEAT_ACTIVE_BEHAVIOUR;
+    // Include FEAT_FLUID_SPH so muscle & soft solids preserve volume (isovolumetric bulging!)
+    cfg.feature_flags = FEAT_FLUID_SPH | FEAT_FIBROUS_SOLIDS | FEAT_STATE_DIFFUSION | FEAT_ACTIVE_BEHAVIOUR;
     cfg.domain_min = Float4{0, 0, 0, 0};
     cfg.domain_max = Float4{0.18f, 0.14f, 0.10f, 0};
     cfg.gravity = Float4{0, 0, 0, 0};
@@ -701,16 +793,18 @@ void demo_muscle_burn_cook(const fs::path& out_root, Backend backend) {
     SoftMatterSolver s;
     s.init(cfg, pal);
 
-    // Row A (top, y=0.095): 10x3x3 Hill-type active muscle bundle (left face fixed, cycles contraction/relaxation)
+    // Row A (top, y=0.095): 10x3x3 ANISOTROPIC Hill-type active muscle bundle:
+    // X-axis = contractile BOND_ACTIVE_MUSCLE fibres, Y/Z/diag = passive elastic endomysium + SPH sarcoplasm!
     uint32_t m_base = add_bonded_block(s, 0.02f, 0.095f, 0.035f, 10, 3, 3, dx, h, m_musc,
-                                       0, 1, 1, 80.0f, 15.0f, 1.5f, 0.35f, BOND_ACTIVE_MUSCLE);
+                                       0, 1, 1, 180.0f, 80.0f, 1.5f, 0.6f,
+                                       BOND_ACTIVE_MUSCLE, PFLAG_ACTIVE, BOND_ISOTROPIC_ELASTIC);
     for (uint32_t i = m_base; i < s.active_count(); ++i) {
         if (s.host().pos_h[i].x < 0.02f + 0.5f * dx) s.host().mat_body_flags[i].w |= PFLAG_FIXED;
     }
 
     // Row B (middle, y=0.055): 14x3x3 burning wood strip (left face ignited at 520 K!)
     uint32_t w_base = add_bonded_block(s, 0.02f, 0.055f, 0.035f, 14, 3, 3, dx, h, m_wood,
-                                       1, 2, 2, 200.0f, 60.0f, 0.5f, 0.2f, BOND_ISOTROPIC_ELASTIC);
+                                       1, 2, 2, 200.0f, 80.0f, 0.5f, 0.35f, BOND_ISOTROPIC_ELASTIC);
     for (uint32_t i = w_base; i < s.active_count(); ++i) {
         const bool left_end = (s.host().pos_h[i].x < 0.02f + 0.5f * dx);
         s.set_state_channel(i, CHAN_TEMPERATURE, left_end ? 520.0f : 300.0f);
@@ -725,30 +819,36 @@ void demo_muscle_burn_cook(const fs::path& out_root, Backend backend) {
             s.set_state_channel(sk, CHAN_TEMPERATURE, 420.0f);
         }
     uint32_t f_base = add_bonded_block(s, 0.02f, 0.015f + dx, 0.035f, 10, 3, 3, dx, h, m_food,
-                                       2, 4, 4, 80.0f, 20.0f, 1.0f, 0.2f, BOND_ISOTROPIC_ELASTIC);
+                                       2, 4, 4, 120.0f, 40.0f, 1.0f, 0.35f, BOND_ISOTROPIC_ELASTIC);
     for (uint32_t i = f_base; i < s.active_count(); ++i) {
         s.set_state_channel(i, CHAN_TEMPERATURE, 295.0f);
         s.set_state_channel(i, CHAN_MOISTURE, 0.85f);
     }
 
+    DemoHealthTracker ht; ht.init(s, dx);
     s.upload_to_device();
     const float dt = 1.0e-4f;
     const int n_frames = 60;
     const int substeps = 25;
     for (int f = 0; f <= n_frames; ++f) {
         if (f > 0) {
-            // Smooth sinusoidal muscle activation wave: contract frames 5..35, relax 36..60
+            // Smooth physiological muscle activation ramp (Thesis Ch. 12: ~60 ms onset, no hammer shock!)
             s.download_to_host();
-            const float act = (f >= 5 && f <= 35) ? 1.0f : 0.0f;
+            float act = 0.0f;
+            if (f >= 5 && f <= 20)       act = static_cast<float>(f - 5) / 15.0f;
+            else if (f > 20 && f <= 38)  act = 1.0f;
+            else if (f > 38 && f <= 48)  act = 1.0f - static_cast<float>(f - 38) / 10.0f;
             s.set_body_activation(1, act);
             s.upload_to_device();
             for (int k = 0; k < substeps; ++k) s.step(dt);
         }
         s.download_to_host();
+        ht.check_frame(s, dt, f);
         s.export_vtp(pvd.next_frame_path(f, f * substeps * dt));
     }
     pvd.write_pvd();
     std::printf("  Wrote %d frames (%u particles) -> %s\n", n_frames + 1, s.active_count(), (pvd.dir / "08_muscle_burn_cook.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
 }
 
 void write_paraview_readme(const fs::path& out_root) {
@@ -827,8 +927,8 @@ int main(int argc, char** argv) {
 
     const auto t1 = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(t1 - t0).count();
-    std::printf("\nAll requested demos completed in %.2f s.\n"
+    std::printf("\nAll requested demos completed in %.2f s (health failures: %d).\n"
                 "See %s for ParaView viewing tips.\n",
-                secs, (out_root / "README_PARAVIEW.txt").c_str());
-    return 0;
+                secs, g_health_failures, (out_root / "README_PARAVIEW.txt").c_str());
+    return g_health_failures == 0 ? 0 : 1;
 }

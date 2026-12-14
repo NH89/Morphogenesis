@@ -397,7 +397,11 @@ SM_HD inline float evaluate_bond_force_and_state(
         f_el = k_eff * L0 * neo * stiffen;
         f_damp = c_damp * dmg_scale * rel_v_axial;
     } else if (btype == BOND_ACTIVE_MUSCLE) {
-        // Hill-type active muscle fibre: slack in passive compression, active contractile tension
+        // Hill-type active muscle fibre: slack in passive compression (0.55 <= lambda <= 1.0),
+        // passive Z-disc steric stop below lambda < 0.55 (45% physiological max shortening)
+        const float sigma_max = 0.5f * (mati.max_active_stress + matj.max_active_stress);
+        const float f_max = (sigma_max > 0.0f) ? (sigma_max * L0 * L0) : (k_eff * 0.5f * L0);
+
         if (cur_strain > 0.0f) {
             // Passive parallel-elastic J-curve tension
             const float toe_e = sm_max(0.5f * (mati.toe_strain + matj.toe_strain), 1e-4f);
@@ -408,12 +412,15 @@ SM_HD inline float evaluate_bond_force_and_state(
                 f_el = k_eff * L0 * (cur_strain - 0.5f * (1.0f - r_toe) * toe_e);
             }
             f_damp = c_damp * rel_v_axial;
+        } else if (lambda < 0.55f) {
+            // Gentle sarcomere Z-disc steric cushion (active force fL is already 0 for lambda <= 0.55)
+            const float k_stop = sm_max(4.0f * k_eff, 50.0f);
+            f_el   = k_stop * (dist - 0.55f * L0);
+            f_damp = c_damp * rel_v_axial;
         }
         if (active_signal > 1e-5f) {
-            const float sigma_max = 0.5f * (mati.max_active_stress + matj.max_active_stress);
-            const float f_max = (sigma_max > 0.0f) ? (sigma_max * L0 * L0) : (k_eff * 0.5f * L0);
-            // Length-tension bell curve centered at lambda = 1.0 (active down to ~0.45 L0)
-            const float dl = (lambda - 1.0f) / 0.55f;
+            // Length-tension bell curve centered at lambda = 1.0, smoothly reaching 0 at lambda = 0.55
+            const float dl = (lambda - 1.0f) / 0.45f;
             const float fL = sm_max(0.0f, 1.0f - dl * dl);
             // Hill force-velocity curve (v_max = 4 * L0 / s)
             const float v_norm = rel_v_axial / sm_max(4.0f * L0, 1e-4f);

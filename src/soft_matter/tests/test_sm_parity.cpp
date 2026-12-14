@@ -1,4 +1,5 @@
 #include "sm_solver.h"
+#include "sm_health.h"
 #include "sm_kernels.h"
 
 #include <chrono>
@@ -146,6 +147,8 @@ void test_cpu_vs_cuda_parity() {
 
     populate_mixed_scene(cpu_solver, h);
     populate_mixed_scene(gpu_solver, h);
+    HealthMonitor mon;
+    mon.capture_reference(cpu_solver, 0.5f * h);
     CHECK(gpu_solver.upload_to_device(), "Upload initial scene to CUDA GPU");
 
     const float dt = 1.0e-4f;
@@ -154,6 +157,12 @@ void test_cpu_vs_cuda_parity() {
         gpu_solver.step(dt);
     }
     CHECK(gpu_solver.download_to_host(), "Download final state from CUDA GPU");
+
+    const HealthReport h_cpu = mon.check(cpu_solver, dt);
+    const HealthReport h_gpu = mon.check(gpu_solver, dt);
+    std::printf("    Health CPU: %s | GPU: %s\n", h_cpu.summary().c_str(), h_gpu.summary().c_str());
+    CHECK(h_cpu.healthy() && h_gpu.healthy(),
+          "Mixed fluid+elastic rollout passes instability, volume-collapse & bond-tangling checks");
 
     const ParityReport rep = compare_parity(cpu_solver.host(), gpu_solver.host(), 1e-4f, 1e-5f);
     std::printf("    matched=%u/%u  max_pos_rel=%.2e (abs=%.2e)  max_vel_rel=%.2e (abs=%.2e)  max_rho_rel=%.2e  bond_mismatches=%u\n",

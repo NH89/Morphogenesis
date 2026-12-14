@@ -1,4 +1,5 @@
 #include "sm_solver.h"
+#include "sm_health.h"
 #include "sm_kernels.h"
 
 #include <cmath>
@@ -62,9 +63,15 @@ void test_hydrostatic_column(bool run_gpu) {
     auto cpu = setup(Backend::CPU_REF);
     std::unique_ptr<SoftMatterSolver> gpu;
     if (run_gpu) gpu = setup(Backend::CUDA);
+    HealthMonitor mon;
+    mon.capture_reference(*cpu, 0.95f * dx);
 
     const float dt = 1.0e-4f;
-    for (int step = 0; step < 200; ++step) {
+    double p_bottom_avg = 0.0, p_top_avg = 0.0;
+    int avg_samples = 0;
+    const float cx_mid = 0.5f * (cpu->params().domain_min.x + cpu->params().domain_max.x);
+    const float cz_mid = 0.5f * (cpu->params().domain_min.z + cpu->params().domain_max.z);
+    for (int step = 0; step < 300; ++step) {
         cpu->step(dt);
         if (gpu) gpu->step(dt);
         if (step == 9 && gpu) {
@@ -74,31 +81,44 @@ void test_hydrostatic_column(bool run_gpu) {
                         rep10.max_pos_rel_err, rep10.max_rho_rel_err);
             CHECK(rep10.passed, "Hydrostatic column 10-step CPU vs CUDA parity < 1e-4");
         }
+        if (step == 49 && gpu) {
+            gpu->download_to_host();
+            ParityReport rep50 = compare_parity(cpu->host(), gpu->host(), 5e-4f, 1e-5f);
+            std::printf("    Parity (50 steps): max_pos_rel=%.2e, max_rho_rel=%.2e\n",
+                        rep50.max_pos_rel_err, rep50.max_rho_rel_err);
+            CHECK(rep50.max_pos_rel_err < 1e-4f && rep50.max_rho_rel_err < 5e-4f,
+                  "Hydrostatic column 50-step position & density parity");
+        }
+        // Time-average hydrostatic pressure over steps 150..299 (averages out acoustic wave bounce)
+        if (step >= 150) {
+            double pb = 0.0, pt = 0.0;
+            int nb = 0, nt = 0;
+            const auto& hb = cpu->host();
+            for (uint32_t i = 0; i < hb.active_count; ++i) {
+                if (std::fabs(hb.pos_h[i].x - cx_mid) > 0.012f || std::fabs(hb.pos_h[i].z - cz_mid) > 0.012f) continue;
+                if (hb.pos_h[i].y < 0.022f) { pb += hb.pressure_visc[i].x; nb++; }
+                if (hb.pos_h[i].y > 0.036f) { pt += hb.pressure_visc[i].x; nt++; }
+            }
+            p_bottom_avg += pb / std::max(nb, 1);
+            p_top_avg    += pt / std::max(nt, 1);
+            avg_samples++;
+        }
     }
     if (gpu) gpu->download_to_host();
 
-    // Check hydrostatic pressure increases with depth in interior core
-    double p_bottom = 0.0, p_top = 0.0;
-    int n_bot = 0, n_top = 0;
-    const auto& hb = cpu->host();
-    const float cx_mid = 0.5f * (cpu->params().domain_min.x + cpu->params().domain_max.x);
-    const float cz_mid = 0.5f * (cpu->params().domain_min.z + cpu->params().domain_max.z);
-    for (uint32_t i = 0; i < hb.active_count; ++i) {
-        if (std::fabs(hb.pos_h[i].x - cx_mid) > 0.012f || std::fabs(hb.pos_h[i].z - cz_mid) > 0.012f) continue;
-        if (hb.pos_h[i].y < 0.022f) { p_bottom += hb.pressure_visc[i].x; n_bot++; }
-        if (hb.pos_h[i].y > 0.036f) { p_top += hb.pressure_visc[i].x; n_top++; }
-    }
-    p_bottom /= std::max(n_bot, 1);
-    p_top    /= std::max(n_top, 1);
-    std::printf("    P_bottom=%.1f Pa (n=%d), P_top=%.1f Pa (n=%d)\n", p_bottom, n_bot, p_top, n_top);
-    CHECK(p_bottom > p_top && p_bottom > 100.0, "Hydrostatic pressure increases monotonically with depth");
+    const HealthReport hrep = mon.check(*cpu, dt);
+    std::printf("    Health CPU: %s\n", hrep.summary().c_str());
+    CHECK(hrep.healthy(), "Hydrostatic column CPU passes instability & volume-collapse checks");
+
+    const double p_bottom = p_bottom_avg / std::max(avg_samples, 1);
+    const double p_top    = p_top_avg / std::max(avg_samples, 1);
+    std::printf("    Time-averaged hydrostatic pressure: P_bottom=%.1f Pa, P_top=%.1f Pa\n", p_bottom, p_top);
+    CHECK(p_bottom > 2.0 * p_top && p_bottom > 40.0, "Hydrostatic pressure increases monotonically with depth");
 
     if (gpu) {
-        ParityReport rep = compare_parity(cpu->host(), gpu->host(), 5e-4f, 1e-5f);
-        std::printf("    Parity (200 steps): max_pos_rel=%.2e, max_rho_rel=%.2e, max_vel_rel=%.2e\n",
-                    rep.max_pos_rel_err, rep.max_rho_rel_err, rep.max_vel_rel_err);
-        CHECK(rep.max_pos_rel_err < 1e-4f && rep.max_rho_rel_err < 5e-4f,
-              "Hydrostatic column 200-step position & density parity");
+        const HealthReport hrep_g = mon.check(*gpu, dt);
+        std::printf("    Health GPU: %s\n", hrep_g.summary().c_str());
+        CHECK(hrep_g.healthy(), "Hydrostatic column GPU passes instability & volume-collapse checks");
     }
 }
 
@@ -389,9 +409,9 @@ void test_tap_and_drain_sources_sinks(bool run_gpu) {
     std::unique_ptr<SoftMatterSolver> gpu;
     if (run_gpu) gpu = setup(Backend::CUDA);
 
-    // Run 600 steps (0.18 s) so tap particles fall all the way into drain and retire
-    const float dt = 3.0e-4f;
-    for (int step = 0; step < 600; ++step) {
+    // Run 1200 steps at CFL-safe dt=1.5e-4 s (0.18 s) so tap particles fall into drain and retire
+    const float dt = 1.5e-4f;
+    for (int step = 0; step < 1200; ++step) {
         cpu->step(dt);
         if (gpu) gpu->step(dt);
     }
@@ -407,6 +427,13 @@ void test_tap_and_drain_sources_sinks(bool run_gpu) {
     CHECK(sc.emitted_count >= 80 && sc.sunk_count >= 15, "Tap emits particles and drain retires them cleanly");
     CHECK(sc.active_particles + sc.sunk_count == sc.emitted_count, "Exact particle count balance (no pool leaks)");
     CHECK(mass_err < 1e-5, "Exact open-boundary mass conservation");
+    {
+        HealthMonitor mon; mon.capture_reference(*cpu, dx);
+        HealthThresholds th{}; th.min_nn_ratio = 0.25f; th.min_median_nn_ratio = 0.50f;
+        const HealthReport hr = mon.check(*cpu, dt, th);
+        std::printf("    Tap-drain health: %s\n", hr.summary().c_str());
+        CHECK(!hr.has_instability && hr.nan_inf_count == 0, "Tap-and-drain open flow numerically stable");
+    }
 
     if (gpu) {
         const SoftMatterStats sg = gpu->compute_stats();

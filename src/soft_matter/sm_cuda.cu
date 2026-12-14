@@ -850,6 +850,27 @@ __global__ void k_compute_forces(
                             fy += p_coeff * ry;
                             fz += p_coeff * rz;
 
+                            // Short-range incompressible anti-clumping core repulsion (CFL-safe & identically 0 for r >= 0.30*h)
+                            const bool either_gas = ((mbfi.w | mbfj.w) & PFLAG_GAS_PHASE) != 0;
+                            const float h_avg  = 0.5f * (hi + pj.w);
+                            const float d_core = 0.33f * h_avg;
+                            if (!either_gas && r < d_core) {
+                                const float inv_r   = 1.0f / r;
+                                const float nx_c    = rx * inv_r;
+                                const float ny_c    = ry * inv_r;
+                                const float nz_c    = rz * inv_r;
+                                const float overlap = 1.0f - (r / d_core);
+                                const float m_avg   = 0.5f * (mi + mj);
+                                const float cs_avg  = 0.5f * (pvi.w + pvj.w);
+                                const float k_core  = 0.85f * m_avg * cs_avg * cs_avg / h_avg;
+                                const float vn = (vi_m.x - vj_m.x) * nx_c + (vi_m.y - vj_m.y) * ny_c + (vi_m.z - vj_m.z) * nz_c;
+                                const float c_core  = 0.20f * sqrtf(sm_max(k_core * m_avg / d_core, 0.0f));
+                                const float f_core  = k_core * overlap * overlap + (vn < 0.0f ? (-c_core * overlap * vn) : 0.0f);
+                                fx += f_core * nx_c;
+                                fy += f_core * ny_c;
+                                fz += f_core * nz_c;
+                            }
+
                             const float mu_eff = harmonic_mean(mui, muj);
                             if (mu_eff > 0.0f) {
                                 const float eps2 = 0.01f * hmax * hmax;
@@ -985,22 +1006,28 @@ __global__ void k_compute_forces(
         }
     };
 
+    auto wall_normal_force = [&](float pen, float v_into_wall) -> float {
+        const float f_el = kw * pen;
+        const float dw_eff = sm_min(dw, 0.5f * mi / safe_dt);
+        return sm_max(0.0f, f_el + dw_eff * v_into_wall);
+    };
+
     if (pi.x < params.domain_min.x + margin) {
-        const float fn = sm_max(0.0f, kw * ((params.domain_min.x + margin) - pi.x) - dw * vi_m.x);
+        const float fn = wall_normal_force((params.domain_min.x + margin) - pi.x, -vi_m.x);
         fx += fn;
         apply_wall_friction(fn, fy, fz, vi_m.y, vi_m.z);
     } else if (pi.x > params.domain_max.x - margin) {
-        const float fn = sm_max(0.0f, kw * (pi.x - (params.domain_max.x - margin)) + dw * vi_m.x);
+        const float fn = wall_normal_force(pi.x - (params.domain_max.x - margin), vi_m.x);
         fx -= fn;
         apply_wall_friction(fn, fy, fz, vi_m.y, vi_m.z);
     }
 
     if (pi.y < params.domain_min.y + margin) {
-        const float fn = sm_max(0.0f, kw * ((params.domain_min.y + margin) - pi.y) - dw * vi_m.y);
+        const float fn = wall_normal_force((params.domain_min.y + margin) - pi.y, -vi_m.y);
         fy += fn;
         apply_wall_friction(fn, fx, fz, vi_m.x, vi_m.z);
     } else if (pi.y > params.domain_max.y - margin) {
-        const float fn = sm_max(0.0f, kw * (pi.y - (params.domain_max.y - margin)) + dw * vi_m.y);
+        const float fn = wall_normal_force(pi.y - (params.domain_max.y - margin), vi_m.y);
         fy -= fn;
         apply_wall_friction(fn, fx, fz, vi_m.x, vi_m.z);
     }
@@ -1013,11 +1040,11 @@ __global__ void k_compute_forces(
     }
 
     if (pi.z < params.domain_min.z + margin) {
-        const float fn = sm_max(0.0f, kw * ((params.domain_min.z + margin) - pi.z) - dw * vi_m.z);
+        const float fn = wall_normal_force((params.domain_min.z + margin) - pi.z, -vi_m.z);
         fz += fn;
         apply_wall_friction(fn, fx, fy, vi_m.x, vi_m.y);
     } else if (pi.z > params.domain_max.z - margin) {
-        const float fn = sm_max(0.0f, kw * (pi.z - (params.domain_max.z - margin)) + dw * vi_m.z);
+        const float fn = wall_normal_force(pi.z - (params.domain_max.z - margin), vi_m.z);
         fz -= fn;
         apply_wall_friction(fn, fx, fy, vi_m.x, vi_m.y);
     }

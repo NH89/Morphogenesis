@@ -22,8 +22,8 @@ struct SolverConfig {
     Float4   gravity                = {0.0f, -9.80665f, 0.0f, 0.0f};
     float    smoothing_radius       = 0.01f;   // h [m]
     uint32_t kernel_type            = KERNEL_WENDLAND_C2;
-    float    wall_stiffness         = 5.0e4f;  // N/m
-    float    wall_damping           = 20.0f;   // N*s/m
+    float    wall_stiffness         = 2.0e3f;  // N/m
+    float    wall_damping           = 0.5f;    // N*s/m
     float    wall_friction_mu       = 0.0f;
     float    restitution            = 0.2f;
     float    ambient_temp_K         = 293.15f;
