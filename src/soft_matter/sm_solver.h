@@ -20,7 +20,8 @@ struct SolverConfig {
     Float4   domain_min             = {0.0f, 0.0f, 0.0f, 0.0f};
     Float4   domain_max             = {0.2f, 0.2f, 0.2f, 0.0f};
     Float4   gravity                = {0.0f, -9.80665f, 0.0f, 0.0f};
-    float    smoothing_radius       = 0.01f;   // h [m]
+    float    smoothing_radius       = 0.01f;   // h [m] (h_min when FEAT_MULTI_RES enabled)
+    float    smoothing_radius_max   = 0.0f;    // h_max [m] for FEAT_MULTI_RES (0 => 2*h)
     uint32_t kernel_type            = KERNEL_WENDLAND_C2;
     float    wall_stiffness         = 2.0e3f;  // N/m
     float    wall_damping           = 0.5f;    // N*s/m
@@ -32,6 +33,14 @@ struct SolverConfig {
     float    xsph_eps               = 0.05f;
     float    max_accel_diag         = 0.0f;    // 0 = unclamped (no silent physics distortion)
     float    max_vel_diag           = 0.0f;
+
+    // Phase 3 opt-in tuning (ignored when corresponding FeatureFlag is 0)
+    bool     auto_pca_anisotropy    = true;    // Yu-Turk WPCA ellipsoids on free-surface particles
+    bool     enable_multi_res_adapt = true;    // Dynamic split/merge adaptation under FEAT_MULTI_RES
+    uint32_t adapt_cooldown_steps   = 12;      // Xu (2025) wake/anti-flicker cooldown
+    float    split_mass_ratio       = 1.75f;   // Split fluid particle if m_i > ratio * m_target
+    float    merge_mass_ratio       = 0.60f;   // Merge fluid pair if both m < ratio * m_target
+    uint32_t max_surfels            = 65536;   // Device surfel capacity for FEAT_SURFEL_COUPLING
 };
 
 // Opaque CUDA implementation state (defined in sm_cuda.cu)
@@ -76,6 +85,15 @@ public:
     void set_particle_activation(uint32_t idx, float activation);
     void set_particle_fixed_pos(uint32_t idx, float x, float y, float z, float vx = 0.0f, float vy = 0.0f, float vz = 0.0f);
 
+    // Phase 3: Ellipsoidal particles, SLAM surfel coupling & multi-resolution foveation
+    void set_particle_ellipsoid(uint32_t idx, const Float4& quat, const Float4& semi_axes, bool mark_thin = true);
+    uint32_t add_surfel(const SurfelDesc& s);
+    void set_surfels(const std::vector<SurfelDesc>& surfels);
+    std::vector<SurfelDesc> extract_surface_surfels() const;
+    uint32_t add_foveation_roi(const FoveationDesc& roi);
+    void set_foveation_roi(uint32_t roi_id, const FoveationDesc& roi);
+    void clear_foveation_rois();
+
     // Explicit host <-> device transfer (no-op for CPU_REF)
     bool upload_to_device();
     bool download_to_host();
@@ -89,8 +107,9 @@ public:
     // Compute CFL timestep bound from current host state
     float compute_cfl_dt() const;
 
-    // Compute aggregate physical statistics from current host state
+    // Compute aggregate physical statistics & Phase 3 SPMP telemetry from current host state
     SoftMatterStats compute_stats() const;
+    SpmpTelemetry   compute_spmp_telemetry() const;
 
     // Exact GPU VRAM budget calculation (including double-buffered ping-pong arrays & grid)
     static size_t bytes_per_particle_gpu(uint32_t feature_flags,
@@ -104,6 +123,17 @@ public:
 
     // Write ASCII VTK XML PolyData (.vtp) with zero VTK library dependency
     bool export_vtp(const std::string& path) const;
+    bool export_surfels_vtp(const std::string& path, const std::vector<SurfelDesc>& surfels) const;
+
+    // Golden snapshot export/verify for OpenCL / Vulkan Compute --parity handoff
+    bool export_golden_snapshot(const std::string& path) const;
+    static ParityReport verify_golden_snapshot(const std::string& path,
+                                               const SoftMatterHostBuffers& test,
+                                               float rel_tol = 1e-4f,
+                                               float abs_tol = 1e-5f);
+
+    // Clone current host state into another solver (for SPMP batched hypothesis rollouts)
+    bool clone_state_to(SoftMatterSolver& dst, Backend dst_backend, const MaterialPalette* override_palette = nullptr) const;
 
     // Accessors
     Backend backend() const { return cfg_.backend; }
@@ -117,12 +147,15 @@ private:
     // CPU reference sub-passes
     void cpu_sources_and_sinks(float dt);
     void cpu_spatial_sort();
+    void cpu_bin_surfels();
     void cpu_density_pressure_normals();
+    void cpu_ellipsoidal_anisotropy(float dt);
     void cpu_state_diffusion(float dt);
     void cpu_phase_and_reactions(float dt);
     void cpu_compute_forces(float dt);
     void cpu_apply_cutting();
     void cpu_integrate(float dt);
+    void cpu_multi_res_adapt(float dt);
 
     // CUDA dispatch wrappers (implemented in sm_cuda.cu)
     bool cuda_init();
@@ -138,19 +171,50 @@ private:
 
     EmitterDesc                   emitters_[MAX_EMITTERS]{};
     SinkDesc                      sinks_[MAX_SINKS]{};
+    FoveationDesc                 foveation_rois_[MAX_FOVEATION_ROIS]{};
     float                         emitter_accum_[MAX_EMITTERS]{};
     uint32_t                      emitter_sample_seq_[MAX_EMITTERS]{};
     CuttingBladeDesc              blade_{};
 
-    // Cumulative open-boundary flux counters
+    // Cumulative open-boundary & multi-res counters
     double                        emitted_mass_kg_ = 0.0;
     double                        sunk_mass_kg_    = 0.0;
     uint64_t                      emitted_count_   = 0;
     uint64_t                      sunk_count_      = 0;
+    uint64_t                      total_splits_    = 0;
+    uint64_t                      total_merges_    = 0;
     uint32_t                      next_particle_id_= 0;
 
     CudaSolverState*              cuda_ = nullptr;
 };
+
+// ---------------------------------------------------------------------------
+// Phase 3: Batched SPMP Multi-Hypothesis Forward Rollout Runner
+// Clones a base state across B parameter hypotheses (e.g. friction, stiffness,
+// viscosity), steps each forward, and scores predicted surfels/positions against
+// target observations.
+// ---------------------------------------------------------------------------
+struct RolloutHypothesis {
+    std::string     label;
+    MaterialPalette palette{};
+    Float4          gravity_override = {0, 0, 0, 0}; // w > 0.5 activates override
+};
+
+struct RolloutResult {
+    std::string             label;
+    float                   surfel_chamfer_m = 0.0f;
+    float                   com_error_m      = 0.0f;
+    SpmpTelemetry           telemetry{};
+    std::vector<SurfelDesc> predicted_surfels;
+};
+
+std::vector<RolloutResult> run_batched_rollouts(
+    const SoftMatterSolver& base_state,
+    const std::vector<RolloutHypothesis>& hypotheses,
+    const std::vector<SurfelDesc>& observed_surfels,
+    int num_steps,
+    float dt,
+    Backend backend = Backend::CUDA);
 
 // Compare two SoftMatterHostBuffers by matching persistent particle_id[]
 // (handles arbitrary intra-cell ordering differences between CPU and GPU!).

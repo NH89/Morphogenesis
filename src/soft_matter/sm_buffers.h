@@ -63,11 +63,16 @@ struct SoftMatterHostBuffers {
     std::vector<Float4>   active_react;    // (activation, reaction_progress, fuel_remaining, heat_release_rate)
     std::vector<Float4>   optical_brdf;    // (albedo_r, albedo_g, albedo_b, roughness)
 
-    // --- Reserved Phase 3 hooks (FEAT_ELLIPSOIDAL / FEAT_SURFEL_COUPLING / FEAT_MULTI_RES) ---
-    std::vector<Float4>   orientation_quat;
-    std::vector<Float4>   semi_axes;
-    std::vector<Uint4>    surfel_binding;
-    std::vector<uint32_t> resolution_level;
+    // --- Phase 3 buffers (FEAT_ELLIPSOIDAL / FEAT_SURFEL_COUPLING / FEAT_MULTI_RES) ---
+    std::vector<Float4>     orientation_quat; // (qx, qy, qz, qw) principal ellipsoid frame
+    std::vector<Float4>     semi_axes;        // (a1, a2, a3, a3/a1 flatness ratio)
+    std::vector<Uint4>      surfel_binding;   // (surfel_idx, object_id, in_contact_flag, 0)
+    std::vector<uint32_t>   resolution_level; // packed (level:8 | cooldown:16 | blend:8)
+
+    // --- Phase 3 SLAM Surfel scene array & spatial grid (FEAT_SURFEL_COUPLING) ---
+    std::vector<SurfelDesc> surfels;
+    std::vector<uint32_t>   surfel_cell_count;
+    std::vector<uint32_t>   surfel_cell_offset;
 
     // --- Reserved Phase 8 hooks (FEAT_MULTI_GPU) ---
     std::vector<uint64_t> global_particle_id;
@@ -152,8 +157,13 @@ struct SoftMatterHostBuffers {
             semi_axes.assign(max_p, Float4{1, 1, 1, 0});
         }
         surfel_binding.clear();
+        surfels.clear();
+        surfel_cell_count.clear();
+        surfel_cell_offset.clear();
         if (feat_flags & FEAT_SURFEL_COUPLING) {
             surfel_binding.assign(max_p, Uint4{INVALID_INDEX, 0, 0, 0});
+            surfel_cell_count.assign(grid_cells + 1u, 0u);
+            surfel_cell_offset.assign(grid_cells + 1u, 0u);
         }
         resolution_level.clear();
         if (feat_flags & FEAT_MULTI_RES) {
@@ -186,6 +196,8 @@ struct SoftMatterHostBuffers {
         b += (active_react.size() + optical_brdf.size()) * sizeof(Float4);
         b += (orientation_quat.size() + semi_axes.size()) * sizeof(Float4);
         b += surfel_binding.size() * sizeof(Uint4);
+        b += surfels.size() * sizeof(SurfelDesc);
+        b += (surfel_cell_count.size() + surfel_cell_offset.size()) * sizeof(uint32_t);
         b += resolution_level.size() * sizeof(uint32_t);
         b += global_particle_id.size() * sizeof(uint64_t);
         return b;
@@ -211,6 +223,36 @@ struct SoftMatterStats {
     double   sunk_mass_kg = 0.0;
     uint64_t emitted_count = 0;
     uint64_t sunk_count = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Phase 3: SPMP Tactile Sensor & Energy-Flow Observation Telemetry
+// ---------------------------------------------------------------------------
+struct TactileSensorReading {
+    uint32_t particle_id       = INVALID_INDEX;
+    uint32_t material_id       = 0;
+    uint32_t body_id           = 0;
+    uint32_t coupled_surfel_id = INVALID_INDEX;
+    Float4   position          = {0, 0, 0, 0};
+    Float4   force_pressure    = {0, 0, 0, 0}; // (fx, fy, fz [N], pressure [Pa])
+    float    speed_m_s         = 0.0f;
+    float    temperature_K     = 0.0f;
+    float    moisture          = 0.0f;
+};
+
+struct SpmpTelemetry {
+    SoftMatterStats stats{};
+    double   bond_elastic_energy_J  = 0.0;
+    double   total_mech_energy_J    = 0.0;
+    uint32_t surface_particle_count = 0;
+    uint32_t thin_ellipsoid_count   = 0;
+    uint32_t surfel_contact_count   = 0;
+    uint64_t total_splits           = 0;
+    uint64_t total_merges           = 0;
+    float    min_h_m                = 0.0f;
+    float    max_h_m                = 0.0f;
+    uint32_t level_counts[4]        = {0, 0, 0, 0};
+    std::vector<TactileSensorReading> sensors;
 };
 
 struct ParityReport {

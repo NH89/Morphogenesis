@@ -1035,6 +1035,175 @@ void demo_peritendon_shear(const fs::path& out_root, Backend backend) {
     if (!ht.print_and_ok()) g_health_failures++;
 }
 
+// ===========================================================================
+// Demo 10: Ellipsoidal Thin Sheets & Bidirectional SLAM Surfel Coupling (Phase 3)
+// ===========================================================================
+void demo_ellipsoid_surfels(const fs::path& out_root, Backend backend) {
+    std::printf("\n[Demo 10] Ellipsoidal Thin Sheets & Bidirectional SLAM Surfel Coupling\n");
+    PvdSeries pvd, pvd_slam, pvd_pred;
+    pvd.init(out_root, "10_ellipsoid_surfels");
+    pvd_slam.dir = pvd.dir; pvd_slam.name = "10_ellipsoid_surfels";
+    pvd_pred.dir = pvd.dir; pvd_pred.name = "10_ellipsoid_surfels";
+
+    MaterialPalette pal{};
+    pal.mats[0] = make_default_water();
+    pal.mats[0].eos_stiffness = 1.5e4f;
+    pal.mats[0].viscosity     = 0.008f;
+    pal.mats[0].contact_stiffness = 500.0f;
+    pal.mats[0].contact_damping   = 0.08f;
+    pal.mats[0].friction_static   = 0.15f;
+    pal.mats[0].friction_dynamic  = 0.10f;
+    pal.mats[1] = make_default_solid(1000.0f, 3.0e4f, 0.20f, 0.15f);
+    pal.mats[1].contact_stiffness = 500.0f;
+    pal.mats[1].contact_damping   = 0.08f;
+    pal.count = 2;
+
+    SolverConfig cfg{};
+    cfg.backend = backend;
+    cfg.max_particles = 2048;
+    cfg.feature_flags = FEAT_FLUID_SPH | FEAT_SURFACE_TENSION | FEAT_ELLIPSOIDAL | FEAT_SURFEL_COUPLING;
+    cfg.domain_min = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+    cfg.domain_max = Float4{0.18f, 0.14f, 0.10f, 0.0f};
+    cfg.gravity    = Float4{0.0f, -9.80665f, 0.0f, 0.0f};
+    cfg.smoothing_radius = 0.010f;
+    cfg.max_surfels = 1024;
+
+    SoftMatterSolver s;
+    s.init(cfg, pal);
+
+    // Inclined SLAM surfel ramp (15 deg slope) catching a falling fluid splash
+    const float dx = 0.005f, m = 1000.0f * dx * dx * dx;
+    const float theta = 0.2618f; // 15 degrees
+    const float cs = std::cos(theta), sn = std::sin(theta);
+    for (int iz = 0; iz < 10; ++iz) {
+        for (int ix = 0; ix < 20; ++ix) {
+            const float u = ix * dx;
+            const float px = 0.03f + u * cs;
+            const float py = 0.065f - u * sn;
+            const float pz = 0.025f + iz * dx;
+            SurfelDesc sd{};
+            sd.pos_radius   = Float4{px, py, pz, 0.0045f};
+            sd.normal_minor = Float4{sn, cs, 0.0f, 0.0045f};
+            sd.vel_conf     = Float4{0.0f, 0.0f, 0.0f, 0.98f};
+            sd.albedo_rough = Float4{0.55f, 0.55f, 0.60f, 0.45f};
+            sd.meta         = Uint4{1u, 1u, SFLAG_ACTIVE | SFLAG_STATIC | SFLAG_OBSERVED, INVALID_INDEX};
+            s.add_surfel(sd);
+        }
+    }
+
+    // Fluid block dropping onto the inclined SLAM surfel ramp -> spreads into an ellipsoidal sheet!
+    for (int iz = 0; iz < 6; ++iz) {
+        for (int iy = 0; iy < 6; ++iy) {
+            for (int ix = 0; ix < 6; ++ix) {
+                s.add_particle(0.045f + ix * dx, 0.080f + iy * dx, 0.035f + iz * dx,
+                               0, 0, 0, m, 0.010f, 0, 1, 1, PFLAG_ACTIVE | PFLAG_FLUID_PHASE | PFLAG_SENSOR);
+            }
+        }
+    }
+
+    DemoHealthTracker ht; ht.init(s, dx);
+    s.upload_to_device();
+
+    const float dt = 1.0e-4f;
+    const int n_frames = 50;
+    const int substeps = 25;
+    for (int f = 0; f <= n_frames; ++f) {
+        if (f > 0) {
+            for (int k = 0; k < substeps; ++k) s.step(dt);
+        }
+        s.download_to_host();
+        ht.check_frame(s, dt, f);
+        const double t_s = f * substeps * dt;
+        s.export_vtp(pvd.next_frame_path(f, t_s));
+        const std::string slam_p = pvd.next_frame_path(f, t_s, "slam_surfels_");
+        s.export_surfels_vtp(slam_p, s.host().surfels);
+        pvd_slam.entries.emplace_back(t_s, fs::path(slam_p).filename().string());
+        const auto pred = s.extract_surface_surfels();
+        const std::string pred_p = pvd.next_frame_path(f, t_s, "pred_surfels_");
+        s.export_surfels_vtp(pred_p, pred);
+        pvd_pred.entries.emplace_back(t_s, fs::path(pred_p).filename().string());
+    }
+    pvd.write_pvd();
+    pvd_slam.write_pvd("_slam");
+    pvd_pred.write_pvd("_pred");
+    std::printf("  Wrote %d frames (%u particles, %zu SLAM surfels) -> %s\n",
+                n_frames + 1, s.active_count(), s.host().surfels.size(), (pvd.dir / "10_ellipsoid_surfels.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
+}
+
+// ===========================================================================
+// Demo 11: Multi-Resolution Dynamic Foveation Split & Merge (Phase 3)
+// ===========================================================================
+void demo_multires_foveation(const fs::path& out_root, Backend backend) {
+    std::printf("\n[Demo 11] Multi-Resolution Dynamic Foveation (Moving Gaze/Tool ROI Split & Merge)\n");
+    PvdSeries pvd;
+    pvd.init(out_root, "11_multires_foveation");
+
+    MaterialPalette pal{};
+    pal.mats[0] = make_default_water();
+    pal.mats[0].eos_stiffness = 1.2e4f;
+    pal.mats[0].viscosity     = 0.015f;
+    pal.count = 1;
+
+    SolverConfig cfg{};
+    cfg.backend = backend;
+    cfg.max_particles = 4096;
+    cfg.feature_flags = FEAT_FLUID_SPH | FEAT_MULTI_RES;
+    cfg.domain_min = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+    cfg.domain_max = Float4{0.20f, 0.10f, 0.12f, 0.0f};
+    cfg.gravity    = Float4{0.0f, -9.80665f, 0.0f, 0.0f};
+    cfg.smoothing_radius     = 0.008f; // h_min = 8 mm (dx = 4 mm)
+    cfg.smoothing_radius_max = 0.016f; // h_max = 16 mm (dx = 8 mm, 8x volume ratio!)
+    cfg.adapt_cooldown_steps = 10;
+
+    SoftMatterSolver s;
+    s.init(cfg, pal);
+
+    // Fill pool with coarse particles (dx = 8 mm, h = 16 mm)
+    const float dx_c = 0.008f, h_c = 0.016f;
+    const float m_c  = 1000.0f * dx_c * dx_c * dx_c;
+    for (int iz = 0; iz < 8; ++iz) {
+        for (int iy = 0; iy < 5; ++iy) {
+            for (int ix = 0; ix < 16; ++ix) {
+                s.add_particle(0.035f + ix * dx_c, 0.012f + iy * dx_c, 0.030f + iz * dx_c,
+                               0, 0, 0, m_c, h_c, 0, 1, 1, PFLAG_ACTIVE | PFLAG_FLUID_PHASE);
+            }
+        }
+    }
+
+    // Moving foveation ROI sweeping from left (x = 0.045) to right (x = 0.155) across the pool!
+    FoveationDesc roi{};
+    roi.center_r_in   = Float4{0.045f, 0.028f, 0.060f, 0.018f};
+    roi.r_out_h_range = Float4{0.040f, 0.008f, 0.016f, 1.0f};
+    roi.vel_mode      = Float4{0.55f, 0.0f, 0.0f, 0.0f};
+    s.add_foveation_roi(roi);
+
+    HealthThresholds th{};
+    th.min_nn_ratio = 0.22f; // variable-radius split daughters start at 0.5 * dx_fine
+    DemoHealthTracker ht; ht.init(s, 0.004f, th);
+    s.upload_to_device();
+
+    const float dt = 1.0e-4f;
+    const int n_frames = 50;
+    const int substeps = 40; // 4 ms/frame -> 0.20 s total -> ROI sweeps 0.11 m across the pool!
+    for (int f = 0; f <= n_frames; ++f) {
+        if (f > 0) {
+            for (int k = 0; k < substeps; ++k) s.step(dt);
+        }
+        s.download_to_host();
+        ht.check_frame(s, dt, f);
+        s.export_vtp(pvd.next_frame_path(f, f * substeps * dt));
+    }
+    const SpmpTelemetry tel = s.compute_spmp_telemetry();
+    pvd.write_pvd();
+    std::printf("  Wrote %d frames (final=%u particles, splits=%llu, merges=%llu, h=[%.4f,%.4f]) -> %s\n",
+                n_frames + 1, s.active_count(),
+                static_cast<unsigned long long>(tel.total_splits),
+                static_cast<unsigned long long>(tel.total_merges),
+                tel.min_h_m, tel.max_h_m, (pvd.dir / "11_multires_foveation.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
+}
+
 void write_paraview_readme(const fs::path& out_root) {
     std::ofstream out(out_root / "README_PARAVIEW.txt");
     out << "SoftMatterCore ParaView Demonstration Guide (v0.2.1)\n"
@@ -1067,14 +1236,20 @@ void write_paraview_readme(const fs::path& out_root) {
         << "09_peritendon_shear/09_peritendon_shear.pvd\n"
         << "  - Feature: Stiff inner fibrous tendon (Mat 2) gliding inside compliant SEBS hyper-elastic peri-tendon gel (Mat 1)\n"
         << "             anchored to outer tendon sheath (Mat 0) to 1000%% local shear strain, then recoiling elastically!\n"
-        << "  - Color by: MaterialID (points) and BondStrain (lines)\n";
+        << "  - Color by: MaterialID (points) and BondStrain (lines)\n\n"
+        << "10_ellipsoid_surfels/10_ellipsoid_surfels.pvd  (+ _slam.pvd & _pred.pvd)\n"
+        << "  - Feature: Fluid splash landing on inclined SLAM surfel ramp, flattening into Yu-Turk ellipsoids & emitting predicted surfels\n"
+        << "  - Color by: FlatnessRatio or SurfelContact (open _slam.pvd alongside to see the inclined surfel ramp!)\n\n"
+        << "11_multires_foveation/11_multires_foveation.pvd\n"
+        << "  - Feature: Moving foveation ROI sweeping left->right across fluid pool, dynamically splitting & coarsening (8x volume ratio)\n"
+        << "  - Color by: SmoothingRadius_h or ResLevel (0=finest fovea, 3=coarsest periphery)\n";
 }
 
 void print_usage(const char* prog) {
     std::printf("Usage: %s [--out <dir>] [--cpu] [--demo <name|all>]\n"
                 "  Demos: dam_break, tap_and_drain, droplet_wetting, incline_friction,\n"
                 "         scalpel_cut, plastic_and_tear, pcl_melt_and_boil, muscle_burn_cook,\n"
-                "         peritendon_shear, all\n", prog);
+                "         peritendon_shear, ellipsoid_surfels, multires_foveation, all\n", prog);
 }
 
 } // namespace
@@ -1105,15 +1280,17 @@ int main(int argc, char** argv) {
                 backend == Backend::CUDA ? "CUDA" : "CPU_REF", out_root.c_str());
 
     auto want = [&](const char* name) { return which == "all" || which == name; };
-    if (want("dam_break"))         demo_dam_break(out_root, backend);
-    if (want("tap_and_drain"))     demo_tap_and_drain(out_root, backend);
-    if (want("droplet_wetting"))   demo_droplet_wetting(out_root, backend);
-    if (want("incline_friction"))  demo_incline_friction(out_root, backend);
-    if (want("scalpel_cut"))       demo_scalpel_cut(out_root, backend);
-    if (want("plastic_and_tear"))  demo_plastic_and_tear(out_root, backend);
-    if (want("pcl_melt_and_boil")) demo_pcl_melt_and_boil(out_root, backend);
-    if (want("muscle_burn_cook"))  demo_muscle_burn_cook(out_root, backend);
-    if (want("peritendon_shear"))  demo_peritendon_shear(out_root, backend);
+    if (want("dam_break"))           demo_dam_break(out_root, backend);
+    if (want("tap_and_drain"))       demo_tap_and_drain(out_root, backend);
+    if (want("droplet_wetting"))     demo_droplet_wetting(out_root, backend);
+    if (want("incline_friction"))    demo_incline_friction(out_root, backend);
+    if (want("scalpel_cut"))         demo_scalpel_cut(out_root, backend);
+    if (want("plastic_and_tear"))    demo_plastic_and_tear(out_root, backend);
+    if (want("pcl_melt_and_boil"))   demo_pcl_melt_and_boil(out_root, backend);
+    if (want("muscle_burn_cook"))    demo_muscle_burn_cook(out_root, backend);
+    if (want("peritendon_shear"))    demo_peritendon_shear(out_root, backend);
+    if (want("ellipsoid_surfels"))   demo_ellipsoid_surfels(out_root, backend);
+    if (want("multires_foveation"))  demo_multires_foveation(out_root, backend);
 
     const auto t1 = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(t1 - t0).count();

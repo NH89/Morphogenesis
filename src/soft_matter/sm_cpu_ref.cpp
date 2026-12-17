@@ -32,9 +32,15 @@ bool SoftMatterSolver::init(const SolverConfig& cfg, const MaterialPalette& pale
         palette_.count   = 1;
     }
 
-    // Domain and spatial grid dimensions (cell_size = smoothing_radius h)
-    const float h = (cfg.smoothing_radius > 1e-6f) ? cfg.smoothing_radius : 0.01f;
-    const float cell_size = h;
+    // Domain and spatial grid dimensions
+    // Uniform mode: cell_size = smoothing_radius h.
+    // Multi-res mode (FEAT_MULTI_RES): cell_size = h_max so 3x3x3 cell search covers max(h_i, h_j)!
+    const float h_min = (cfg.smoothing_radius > 1e-6f) ? cfg.smoothing_radius : 0.01f;
+    const bool  is_mr = (cfg.feature_flags & FEAT_MULTI_RES) != 0;
+    const float h_max = is_mr
+        ? ((cfg.smoothing_radius_max > h_min) ? cfg.smoothing_radius_max : (2.0f * h_min))
+        : h_min;
+    const float cell_size = h_max;
     const float inv_cell  = 1.0f / cell_size;
 
     const float dx = sm_max(cfg.domain_max.x - cfg.domain_min.x, cell_size);
@@ -63,19 +69,26 @@ bool SoftMatterSolver::init(const SolverConfig& cfg, const MaterialPalette& pale
 
     host_.allocate(cfg.max_particles, total_cells, flags, max_bonds, state_chans);
 
+    const uint32_t p3_subflags =
+        (cfg.auto_pca_anisotropy ? P3FLAG_AUTO_PCA_ANISO : 0u) |
+        (cfg.enable_multi_res_adapt ? P3FLAG_ENABLE_ADAPT : 0u);
+
     params_.domain_min      = cfg.domain_min;
     params_.domain_max      = cfg.domain_max;
     params_.gravity_dt      = Float4{cfg.gravity.x, cfg.gravity.y, cfg.gravity.z, 1e-4f};
-    params_.cell_size_h     = Float4{cell_size, inv_cell, h, static_cast<float>(cfg.kernel_type)};
+    params_.cell_size_h     = Float4{cell_size, inv_cell, h_min, static_cast<float>(cfg.kernel_type)};
     params_.grid_res        = Int4{nx, ny, nz, static_cast<int32_t>(total_cells)};
     params_.counts          = Uint4{0u, cfg.max_particles, max_bonds, state_chans};
     params_.features        = Uint4{flags, palette_.count, 0u, 0u};
     params_.boundary_params = Float4{cfg.wall_stiffness, cfg.wall_damping, cfg.wall_friction_mu, cfg.restitution};
     params_.ambient_params  = Float4{cfg.ambient_temp_K, cfg.ambient_moisture, cfg.cfl_factor, cfg.xsph_eps};
     params_.limits_time     = Float4{cfg.max_accel_diag, cfg.max_vel_diag, 0.0f, 0.0f};
+    params_.p3_counts       = Uint4{0u, 0u, cfg.adapt_cooldown_steps, p3_subflags};
+    params_.p3_multi_res    = Float4{h_min, h_max, cfg.split_mass_ratio, cfg.merge_mass_ratio};
 
     std::memset(emitters_, 0, sizeof(emitters_));
     std::memset(sinks_, 0, sizeof(sinks_));
+    std::memset(foveation_rois_, 0, sizeof(foveation_rois_));
     std::memset(emitter_accum_, 0, sizeof(emitter_accum_));
     std::memset(emitter_sample_seq_, 0, sizeof(emitter_sample_seq_));
     std::memset(&blade_, 0, sizeof(blade_));
@@ -84,6 +97,8 @@ bool SoftMatterSolver::init(const SolverConfig& cfg, const MaterialPalette& pale
     sunk_mass_kg_     = 0.0;
     emitted_count_    = 0;
     sunk_count_       = 0;
+    total_splits_     = 0;
+    total_merges_     = 0;
     next_particle_id_ = 0;
 
     if (cfg_.backend == Backend::CUDA) {
@@ -130,6 +145,17 @@ uint32_t SoftMatterSolver::add_particle(float x, float y, float z,
         const MaterialClass& m = palette_.mats[mid];
         host_.active_react[idx] = Float4{0.0f, 0.0f, 1.0f, 0.0f};
         host_.optical_brdf[idx] = Float4{m.albedo_r, m.albedo_g, m.albedo_b, m.roughness};
+    }
+    if (host_.feature_flags & FEAT_ELLIPSOIDAL) {
+        const float r0 = 0.5f * use_h;
+        host_.orientation_quat[idx] = Float4{0.0f, 0.0f, 0.0f, 1.0f};
+        host_.semi_axes[idx]        = Float4{r0, r0, r0, 1.0f};
+    }
+    if (host_.feature_flags & FEAT_SURFEL_COUPLING) {
+        host_.surfel_binding[idx] = Uint4{INVALID_INDEX, 0u, 0u, 0u};
+    }
+    if (host_.feature_flags & FEAT_MULTI_RES) {
+        host_.resolution_level[idx] = pack_res_meta(0u, 0u, 0u);
     }
     if (host_.feature_flags & FEAT_MULTI_GPU) {
         host_.global_particle_id[idx] = static_cast<uint64_t>(host_.particle_id[idx]);
@@ -244,6 +270,70 @@ void SoftMatterSolver::set_particle_fixed_pos(uint32_t idx, float x, float y, fl
     host_.vel_eval[idx].z = vz;
 }
 
+void SoftMatterSolver::set_particle_ellipsoid(uint32_t idx, const Float4& quat, const Float4& semi_axes, bool mark_thin) {
+    if (!(host_.feature_flags & FEAT_ELLIPSOIDAL) || idx >= host_.active_count) return;
+    const float qlen = std::sqrt(quat.x * quat.x + quat.y * quat.y + quat.z * quat.z + quat.w * quat.w);
+    Float4 q = (qlen > 1e-9f) ? Float4{quat.x / qlen, quat.y / qlen, quat.z / qlen, quat.w / qlen}
+                              : Float4{0.0f, 0.0f, 0.0f, 1.0f};
+    if (q.w < 0.0f) { q.x = -q.x; q.y = -q.y; q.z = -q.z; q.w = -q.w; }
+    const float a1 = sm_max(semi_axes.x, 1e-6f);
+    const float a2 = sm_max(semi_axes.y, 1e-6f);
+    const float a3 = sm_max(semi_axes.z, 1e-6f);
+    host_.orientation_quat[idx] = q;
+    host_.semi_axes[idx]        = Float4{a1, a2, a3, a3 / a1};
+    if (mark_thin) {
+        host_.mat_body_flags[idx].w |= PFLAG_THIN_STRUCTURE;
+    }
+}
+
+uint32_t SoftMatterSolver::add_surfel(const SurfelDesc& s) {
+    if (!(host_.feature_flags & FEAT_SURFEL_COUPLING)) return INVALID_INDEX;
+    if (host_.surfels.size() >= cfg_.max_surfels) return INVALID_INDEX;
+    SurfelDesc sc = s;
+    const float nlen = std::sqrt(sc.normal_minor.x * sc.normal_minor.x +
+                                 sc.normal_minor.y * sc.normal_minor.y +
+                                 sc.normal_minor.z * sc.normal_minor.z);
+    if (nlen > 1e-9f) {
+        sc.normal_minor.x /= nlen; sc.normal_minor.y /= nlen; sc.normal_minor.z /= nlen;
+    } else {
+        sc.normal_minor.x = 0.0f; sc.normal_minor.y = 1.0f; sc.normal_minor.z = 0.0f;
+    }
+    if (sc.normal_minor.w <= 0.0f) sc.normal_minor.w = sc.pos_radius.w;
+    sc.meta.z |= SFLAG_ACTIVE;
+    const uint32_t id = static_cast<uint32_t>(host_.surfels.size());
+    host_.surfels.push_back(sc);
+    params_.p3_counts.x = static_cast<uint32_t>(host_.surfels.size());
+    return id;
+}
+
+void SoftMatterSolver::set_surfels(const std::vector<SurfelDesc>& surfels) {
+    if (!(host_.feature_flags & FEAT_SURFEL_COUPLING)) return;
+    host_.surfels.clear();
+    const size_t n = std::min<size_t>(surfels.size(), cfg_.max_surfels);
+    host_.surfels.reserve(n);
+    for (size_t i = 0; i < n; ++i) add_surfel(surfels[i]);
+    params_.p3_counts.x = static_cast<uint32_t>(host_.surfels.size());
+}
+
+uint32_t SoftMatterSolver::add_foveation_roi(const FoveationDesc& roi) {
+    if (params_.p3_counts.y >= MAX_FOVEATION_ROIS) return INVALID_INDEX;
+    const uint32_t id = params_.p3_counts.y++;
+    foveation_rois_[id] = roi;
+    return id;
+}
+
+void SoftMatterSolver::set_foveation_roi(uint32_t roi_id, const FoveationDesc& roi) {
+    if (roi_id < MAX_FOVEATION_ROIS) {
+        foveation_rois_[roi_id] = roi;
+        if (roi_id >= params_.p3_counts.y) params_.p3_counts.y = roi_id + 1u;
+    }
+}
+
+void SoftMatterSolver::clear_foveation_rois() {
+    std::memset(foveation_rois_, 0, sizeof(foveation_rois_));
+    params_.p3_counts.y = 0u;
+}
+
 bool SoftMatterSolver::upload_to_device() {
     if (cfg_.backend == Backend::CUDA) {
         return cuda_upload();
@@ -280,7 +370,13 @@ void SoftMatterSolver::step(float dt) {
     }
 
     cpu_spatial_sort();
+    if (host_.feature_flags & FEAT_SURFEL_COUPLING) {
+        cpu_bin_surfels();
+    }
     cpu_density_pressure_normals();
+    if (host_.feature_flags & FEAT_ELLIPSOIDAL) {
+        cpu_ellipsoidal_anisotropy(dt);
+    }
     if (host_.feature_flags & FEAT_STATE_DIFFUSION) {
         cpu_state_diffusion(dt);
     }
@@ -292,6 +388,9 @@ void SoftMatterSolver::step(float dt) {
         cpu_apply_cutting();
     }
     cpu_integrate(dt);
+    if ((host_.feature_flags & FEAT_MULTI_RES) && (params_.p3_counts.w & P3FLAG_ENABLE_ADAPT)) {
+        cpu_multi_res_adapt(dt);
+    }
 
     params_.limits_time.z += dt;
     params_.limits_time.w += 1.0f;
@@ -318,9 +417,11 @@ void SoftMatterSolver::cpu_spatial_sort() {
 
     for (uint32_t i = 0; i < N; ++i) {
         const Float4 p = host_.pos_h[i];
-        const uint32_t mid = host_.mat_body_flags[i].x;
+        const Uint4 mbf = host_.mat_body_flags[i];
+        const uint32_t mid = mbf.x;
+        const bool retired = (mbf.w & PFLAG_ACTIVE) == 0u;
         bool sunk = false;
-        if (check_sinks) {
+        if (!retired && check_sinks) {
             for (uint32_t s = 0; s < num_sinks; ++s) {
                 if (point_in_sink(sinks_[s], p.x, p.y, p.z, mid)) {
                     sunk = true;
@@ -329,7 +430,9 @@ void SoftMatterSolver::cpu_spatial_sort() {
             }
         }
         uint32_t cell;
-        if (sunk) {
+        if (retired) {
+            cell = G; // Retired by multi-res merge -> compacted out cleanly without sink flux count
+        } else if (sunk) {
             cell = G; // Sentinel sink bucket -> compacted out of [0, new_active)
             sunk_count_++;
             sunk_mass_kg_ += static_cast<double>(host_.vel_mass[i].w);
@@ -910,6 +1013,8 @@ void SoftMatterSolver::cpu_compute_forces(float dt) {
     const bool do_st      = (host_.feature_flags & FEAT_SURFACE_TENSION) != 0;
     const bool do_contact = (host_.feature_flags & FEAT_CONTACT_FRICTION) != 0;
     const bool do_bonds   = (host_.feature_flags & FEAT_FIBROUS_SOLIDS) != 0;
+    const bool do_ellip   = (host_.feature_flags & FEAT_ELLIPSOIDAL) != 0;
+    const bool do_surfels = (host_.feature_flags & FEAT_SURFEL_COUPLING) != 0 && !host_.surfels.empty();
     const float safe_dt   = sm_max(dt, 1e-7f);
 
     for (uint32_t i = 0; i < N; ++i) {
@@ -932,14 +1037,21 @@ void SoftMatterSolver::cpu_compute_forces(float dt) {
         float fy = grav_sign * mi * params_.gravity_dt.y;
         float fz = grav_sign * mi * params_.gravity_dt.z;
 
-        // 1. Neighbor Loop: SPH Fluid + Akinci Surface Tension + Non-Adhering Contact & Friction
-        if (do_fluid || do_contact || do_st) {
+        // 1. Neighbor Loop: SPH Fluid + Akinci Surface Tension + Non-Adhering Contact & Friction + Surfels
+        if (do_fluid || do_contact || do_st || do_surfels) {
             const int32_t cx = std::clamp(static_cast<int32_t>(std::floor((pi.x - params_.domain_min.x) * inv_cell)), 0, gres.x - 1);
             const int32_t cy = std::clamp(static_cast<int32_t>(std::floor((pi.y - params_.domain_min.y) * inv_cell)), 0, gres.y - 1);
             const int32_t cz = std::clamp(static_cast<int32_t>(std::floor((pi.z - params_.domain_min.z) * inv_cell)), 0, gres.z - 1);
 
             const float pi_term = Pi / (rhoi * rhoi);
             const Float4 sni = do_st ? host_.surface_normal[i] : Float4{0, 0, 0, 0};
+            float Ti[6] = {1, 0, 0, 1, 0, 1};
+            if (do_ellip) {
+                ellipsoid_pressure_tensor(host_.orientation_quat[i], host_.semi_axes[i], rhoi, mati.rest_density, Ti);
+            }
+            uint32_t best_surfel = INVALID_INDEX;
+            uint32_t best_sobj   = 0u;
+            float    best_sd2    = 1e18f;
 
             for (int32_t dz = -1; dz <= 1; ++dz) {
                 const int32_t nz = cz + dz;
@@ -1051,10 +1163,25 @@ void SoftMatterSolver::cpu_compute_forces(float dt) {
                                 const float muj  = host_.pressure_visc[j].y;
 
                                 const float gfac = sph_grad_factor_sym(r, hi, pj.w, ktype);
-                                const float p_coeff = -mi * mj * (pi_term + Pj / (rhoj * rhoj)) * gfac;
-                                fx += p_coeff * rx;
-                                fy += p_coeff * ry;
-                                fz += p_coeff * rz;
+                                const float pj_term = Pj / (rhoj * rhoj);
+                                if (do_ellip) {
+                                    float Tj[6] = {1, 0, 0, 1, 0, 1};
+                                    if (host_.semi_axes[j].w < 0.99f) {
+                                        ellipsoid_pressure_tensor(host_.orientation_quat[j], host_.semi_axes[j], rhoj, matj.rest_density, Tj);
+                                    }
+                                    float tix, tiy, tiz, tjx, tjy, tjz;
+                                    sym3x3_mul_vec(Ti, rx, ry, rz, tix, tiy, tiz);
+                                    sym3x3_mul_vec(Tj, rx, ry, rz, tjx, tjy, tjz);
+                                    const float scale = -mi * mj * gfac;
+                                    fx += scale * (pi_term * tix + pj_term * tjx);
+                                    fy += scale * (pi_term * tiy + pj_term * tjy);
+                                    fz += scale * (pi_term * tiz + pj_term * tjz);
+                                } else {
+                                    const float p_coeff = -mi * mj * (pi_term + pj_term) * gfac;
+                                    fx += p_coeff * rx;
+                                    fy += p_coeff * ry;
+                                    fz += p_coeff * rz;
+                                }
 
                                 // Short-range incompressible anti-clumping core repulsion (prevents r -> 0 pairing
                                 // collapse on free surfaces where P=0; CFL-safe & identically 0 for r >= 0.30*h)
@@ -1112,8 +1239,28 @@ void SoftMatterSolver::cpu_compute_forces(float dt) {
                                 }
                             }
                         }
+                        if (do_surfels) {
+                            const uint32_t s_start = host_.surfel_cell_offset[cell];
+                            const uint32_t s_end   = s_start + host_.surfel_cell_count[cell];
+                            for (uint32_t s = s_start; s < s_end; ++s) {
+                                const SurfelDesc& sd = host_.surfels[s];
+                                const uint32_t smid = (sd.meta.y < palette_.count) ? sd.meta.y : 0u;
+                                float sd2 = 1e18f;
+                                if (evaluate_surfel_contact(pi, vi_m, hi, mati, sd, palette_.mats[smid],
+                                                            safe_dt, fx, fy, fz, sd2)) {
+                                    if (sd2 < best_sd2) {
+                                        best_sd2    = sd2;
+                                        best_surfel = s;
+                                        best_sobj   = sd.meta.x;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            }
+            if (do_surfels) {
+                host_.surfel_binding[i] = Uint4{best_surfel, best_sobj, (best_surfel != INVALID_INDEX ? 1u : 0u), 0u};
             }
         }
 
@@ -1479,6 +1626,9 @@ size_t SoftMatterSolver::bytes_per_particle_gpu(uint32_t feature_flags,
     }
     if (flags & FEAT_PHASE_CHANGE)    bpp += 2 * sizeof(Float4);  // 32 B
     if (flags & FEAT_ACTIVE_BEHAVIOUR)bpp += 4 * sizeof(Float4);  // 64 B (active_react + optical_brdf)
+    if (flags & FEAT_ELLIPSOIDAL)     bpp += 4 * sizeof(Float4);  // 64 B (orientation_quat + semi_axes ping-pong)
+    if (flags & FEAT_SURFEL_COUPLING) bpp += 2 * sizeof(Uint4);   // 32 B (surfel_binding ping-pong)
+    if (flags & FEAT_MULTI_RES)       bpp += 5 * sizeof(uint32_t);// 20 B (res_level ping-pong + merge/split scratch)
     if (flags & FEAT_FIBROUS_SOLIDS) {
         // 6 arrays (partner, restlen, stiffness, limit, damping, type_flags) * 4 B * 2 (ping-pong) = 48 B/slot
         bpp += static_cast<size_t>(max_bonds_per_particle) * 48;
@@ -1676,6 +1826,46 @@ bool SoftMatterSolver::export_vtp(const std::string& path) const {
         }
         out << "        </DataArray>\n";
     }
+    if (host_.feature_flags & FEAT_ELLIPSOIDAL) {
+        out << "        <DataArray type=\"Float32\" Name=\"OrientationQuat\" NumberOfComponents=\"4\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) {
+            const Float4 q = host_.orientation_quat[i];
+            out << q.x << " " << q.y << " " << q.z << " " << q.w << "\n";
+        }
+        out << "        </DataArray>\n";
+        out << "        <DataArray type=\"Float32\" Name=\"SemiAxes\" NumberOfComponents=\"3\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) {
+            const Float4 a = host_.semi_axes[i];
+            out << a.x << " " << a.y << " " << a.z << "\n";
+        }
+        out << "        </DataArray>\n";
+        out << "        <DataArray type=\"Float32\" Name=\"FlatnessRatio\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.semi_axes[i].w << " ";
+        out << "\n        </DataArray>\n";
+        out << "        <DataArray type=\"Float32\" Name=\"EllipsoidNormal\" NumberOfComponents=\"3\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) {
+            float e1[3], e2[3], e3[3];
+            quat_to_mat3(host_.orientation_quat[i], e1, e2, e3);
+            out << e3[0] << " " << e3[1] << " " << e3[2] << "\n";
+        }
+        out << "        </DataArray>\n";
+    }
+    if (host_.feature_flags & FEAT_SURFEL_COUPLING) {
+        out << "        <DataArray type=\"UInt32\" Name=\"SurfelContact\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.surfel_binding[i].z << " ";
+        out << "\n        </DataArray>\n";
+    }
+    if (host_.feature_flags & FEAT_MULTI_RES) {
+        out << "        <DataArray type=\"Float32\" Name=\"SmoothingRadius_h\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.pos_h[i].w << " ";
+        out << "\n        </DataArray>\n";
+        out << "        <DataArray type=\"Float32\" Name=\"ParticleMass\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << host_.vel_mass[i].w << " ";
+        out << "\n        </DataArray>\n";
+        out << "        <DataArray type=\"UInt32\" Name=\"ResLevel\" format=\"ascii\">\n";
+        for (uint32_t i = 0; i < N; ++i) out << res_get_level(host_.resolution_level[i]) << " ";
+        out << "\n        </DataArray>\n";
+    }
     out << "      </PointData>\n";
 
     if (M > 0) {
@@ -1752,6 +1942,21 @@ ParityReport compare_parity(const SoftMatterHostBuffers& ref,
         update_vec3(ref.pos_h[i], test.pos_h[j], rep.max_pos_abs_err, rep.max_pos_rel_err);
         update_vec3(ref.vel_mass[i], test.vel_mass[j], rep.max_vel_abs_err, rep.max_vel_rel_err);
 
+        if ((ref.feature_flags & FEAT_MULTI_RES) && (test.feature_flags & FEAT_MULTI_RES)) {
+            const float h_err = std::fabs(ref.pos_h[i].w - test.pos_h[j].w);
+            const float m_err = std::fabs(ref.vel_mass[i].w - test.vel_mass[j].w);
+            if (h_err > abs_tol && (h_err / sm_max(ref.pos_h[i].w, 1e-4f)) > rel_tol) rep.passed = false;
+            if (m_err > abs_tol * 1e-3f && (m_err / sm_max(ref.vel_mass[i].w, 1e-9f)) > rel_tol) rep.passed = false;
+        }
+        if ((ref.feature_flags & FEAT_ELLIPSOIDAL) && (test.feature_flags & FEAT_ELLIPSOIDAL)) {
+            const float a_err = std::fabs(ref.semi_axes[i].x - test.semi_axes[j].x)
+                              + std::fabs(ref.semi_axes[i].y - test.semi_axes[j].y)
+                              + std::fabs(ref.semi_axes[i].z - test.semi_axes[j].z);
+            if (a_err > abs_tol * 3.0f && (a_err / sm_max(ref.semi_axes[i].x, 1e-4f)) > rel_tol * 3.0f) {
+                rep.passed = false;
+            }
+        }
+
         const float rho_err = std::fabs(ref.force_density[i].w - test.force_density[j].w);
         const float rho_rel = rho_err / sm_max(std::fabs(ref.force_density[i].w), 1e-3f);
         if (rho_rel > rep.max_rho_rel_err) rep.max_rho_rel_err = rho_rel;
@@ -1791,6 +1996,856 @@ ParityReport compare_parity(const SoftMatterHostBuffers& ref,
     }
 
     return rep;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3A: CPU Ellipsoidal WPCA + Cardano 3x3 Eigen + Vorticity Advection
+// ---------------------------------------------------------------------------
+void SoftMatterSolver::cpu_ellipsoidal_anisotropy(float dt) {
+    const uint32_t N = host_.active_count;
+    if (N == 0) return;
+
+    const Int4 gres = params_.grid_res;
+    const float inv_cell = params_.cell_size_h.y;
+    const uint32_t ktype = static_cast<uint32_t>(params_.cell_size_h.w);
+    const bool auto_pca  = (params_.p3_counts.w & P3FLAG_AUTO_PCA_ANISO) != 0;
+
+    for (uint32_t i = 0; i < N; ++i) {
+        const Float4 pi   = host_.pos_h[i];
+        const Float4 vi   = host_.vel_mass[i];
+        const float  hi   = pi.w;
+        const Uint4  mbfi = host_.mat_body_flags[i];
+        const bool is_thin = (mbfi.w & PFLAG_THIN_STRUCTURE) != 0;
+        const float r_pca  = 1.25f * hi;
+        const float r_pca2 = r_pca * r_pca;
+
+        const int32_t cx = std::clamp(static_cast<int32_t>(std::floor((pi.x - params_.domain_min.x) * inv_cell)), 0, gres.x - 1);
+        const int32_t cy = std::clamp(static_cast<int32_t>(std::floor((pi.y - params_.domain_min.y) * inv_cell)), 0, gres.y - 1);
+        const int32_t cz = std::clamp(static_cast<int32_t>(std::floor((pi.z - params_.domain_min.z) * inv_cell)), 0, gres.z - 1);
+
+        // Pass 1: component-filtered weighted mean + vorticity curl(v)
+        float w_sum = 0.0f;
+        float mx = 0.0f, my = 0.0f, mz = 0.0f;
+        float omx = 0.0f, omy = 0.0f, omz = 0.0f;
+        uint32_t nbr_cnt = 0;
+
+        for (int32_t dz = -1; dz <= 1; ++dz) {
+            const int32_t nz = cz + dz; if (nz < 0 || nz >= gres.z) continue;
+            for (int32_t dy = -1; dy <= 1; ++dy) {
+                const int32_t ny = cy + dy; if (ny < 0 || ny >= gres.y) continue;
+                for (int32_t dx = -1; dx <= 1; ++dx) {
+                    const int32_t nx = cx + dx; if (nx < 0 || nx >= gres.x) continue;
+                    const uint32_t cell  = static_cast<uint32_t>((nz * gres.y + ny) * gres.x + nx);
+                    const uint32_t start = host_.cell_offset[cell];
+                    const uint32_t end   = start + host_.cell_count[cell];
+                    for (uint32_t j = start; j < end; ++j) {
+                        if (j == i) continue;
+                        const Uint4 mbfj = host_.mat_body_flags[j];
+                        // Connected-component / body filter (Yu & Turk 2013 Sec. 4.3)
+                        if (mbfj.y != mbfi.y) continue;
+                        const Float4 pj = host_.pos_h[j];
+                        const float rx = pi.x - pj.x, ry = pi.y - pj.y, rz = pi.z - pj.z;
+                        const float r2 = rx * rx + ry * ry + rz * rz;
+                        if (r2 >= r_pca2 || r2 < 1e-16f) continue;
+                        const float r = std::sqrt(r2);
+                        const float q = r / r_pca;
+                        const float w = 1.0f - q * q * q;
+                        w_sum += w;
+                        mx += w * pj.x; my += w * pj.y; mz += w * pj.z;
+                        if (r < hi) {
+                            nbr_cnt++;
+                            if (is_thin) {
+                                const Float4 vj = host_.vel_mass[j];
+                                const float volj = vj.w / sm_max(host_.force_density[j].w, 1e-3f);
+                                const float gfac = sph_grad_factor_sym(r, hi, pj.w, ktype);
+                                const float gx = gfac * rx, gy = gfac * ry, gz = gfac * rz;
+                                const float dvx = vj.x - vi.x, dvy = vj.y - vi.y, dvz = vj.z - vi.z;
+                                // omega = 0.5 * sum vol_j * (dv x grad W)
+                                omx += 0.5f * volj * (dvy * gz - dvz * gy);
+                                omy += 0.5f * volj * (dvz * gx - dvx * gz);
+                                omz += 0.5f * volj * (dvx * gy - dvy * gx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (w_sum > 1e-6f) { mx /= w_sum; my /= w_sum; mz /= w_sum; }
+        else               { mx = pi.x; my = pi.y; mz = pi.z; }
+
+        const float com_off = std::sqrt((mx - pi.x) * (mx - pi.x) + (my - pi.y) * (my - pi.y) + (mz - pi.z) * (mz - pi.z));
+        const bool is_surface = is_thin || (nbr_cnt < 18u) || (com_off > 0.12f * hi) ||
+                                ((mbfi.w & (PFLAG_FRACTURED_SURFACE | PFLAG_CUT_SURFACE)) != 0u);
+        if (is_surface) host_.mat_body_flags[i].w |=  PFLAG_SURFACE_PARTICLE;
+        else            host_.mat_body_flags[i].w &= ~PFLAG_SURFACE_PARTICLE;
+
+        if (is_thin) {
+            // Authored thin anatomical structure: preserve semi-axes, rotate quaternion by local vorticity
+            host_.orientation_quat[i] = quat_integrate_omega(host_.orientation_quat[i], omx, omy, omz, dt);
+            continue;
+        }
+        if (!auto_pca) continue;
+
+        const float r0 = 0.5f * hi;
+        if (!is_surface || w_sum <= 1e-6f || nbr_cnt < 4u) {
+            host_.orientation_quat[i] = Float4{0.0f, 0.0f, 0.0f, 1.0f};
+            host_.semi_axes[i]        = Float4{r0, r0, r0, 1.0f};
+            continue;
+        }
+
+        // Pass 2: weighted covariance C_i around smoothed mean
+        float c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0;
+        for (int32_t dz = -1; dz <= 1; ++dz) {
+            const int32_t nz = cz + dz; if (nz < 0 || nz >= gres.z) continue;
+            for (int32_t dy = -1; dy <= 1; ++dy) {
+                const int32_t ny = cy + dy; if (ny < 0 || ny >= gres.y) continue;
+                for (int32_t dx = -1; dx <= 1; ++dx) {
+                    const int32_t nx = cx + dx; if (nx < 0 || nx >= gres.x) continue;
+                    const uint32_t cell  = static_cast<uint32_t>((nz * gres.y + ny) * gres.x + nx);
+                    const uint32_t start = host_.cell_offset[cell];
+                    const uint32_t end   = start + host_.cell_count[cell];
+                    for (uint32_t j = start; j < end; ++j) {
+                        if (host_.mat_body_flags[j].y != mbfi.y) continue;
+                        const Float4 pj = host_.pos_h[j];
+                        const float rx = pi.x - pj.x, ry = pi.y - pj.y, rz = pi.z - pj.z;
+                        const float r2 = rx * rx + ry * ry + rz * rz;
+                        if (r2 >= r_pca2) continue;
+                        const float q = std::sqrt(r2) / r_pca;
+                        const float w = (1.0f - q * q * q) / w_sum;
+                        const float ux = pj.x - mx, uy = pj.y - my, uz = pj.z - mz;
+                        c00 += w * ux * ux; c01 += w * ux * uy; c02 += w * ux * uz;
+                        c11 += w * uy * uy; c12 += w * uy * uz; c22 += w * uz * uz;
+                    }
+                }
+            }
+        }
+
+        float lam[3], e1[3], e2[3], e3[3];
+        sym3x3_eigen(c00, c01, c02, c11, c12, c22, lam, e1, e2, e3);
+        const float s1_raw = std::sqrt(sm_max(lam[0], 1e-10f));
+        const float s2_raw = sm_max(std::sqrt(sm_max(lam[1], 0.0f)), 0.25f * s1_raw); // kr = 4 (Yu & Turk 2013)
+        const float s3_raw = sm_max(std::sqrt(sm_max(lam[2], 0.0f)), 0.25f * s1_raw);
+        const float vol_scale = r0 / sm_max(std::cbrt(s1_raw * s2_raw * s3_raw), 1e-8f);
+        const float a1 = s1_raw * vol_scale;
+        const float a2 = s2_raw * vol_scale;
+        const float a3 = s3_raw * vol_scale;
+
+        host_.orientation_quat[i] = mat3_to_quat(e1, e2, e3);
+        host_.semi_axes[i]        = Float4{a1, a2, a3, a3 / sm_max(a1, 1e-8f)};
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3B: CPU Surfel Kinematics & Spatial Grid Binning (FEAT_SURFEL_COUPLING)
+// ---------------------------------------------------------------------------
+void SoftMatterSolver::cpu_bin_surfels() {
+    const uint32_t S = static_cast<uint32_t>(host_.surfels.size());
+    params_.p3_counts.x = S;
+    const uint32_t G = host_.total_cells;
+    std::fill(host_.surfel_cell_count.begin(), host_.surfel_cell_count.end(), 0u);
+    std::fill(host_.surfel_cell_offset.begin(), host_.surfel_cell_offset.end(), 0u);
+    if (S == 0) return;
+
+    const float dt = params_.gravity_dt.w;
+    const float inv_cell = params_.cell_size_h.y;
+    std::vector<uint32_t> scell(S, 0u), slocal(S, 0u);
+    for (uint32_t s = 0; s < S; ++s) {
+        auto& sd = host_.surfels[s];
+        if (sd.meta.z & SFLAG_KINEMATIC) {
+            sd.pos_radius.x += sd.vel_conf.x * dt;
+            sd.pos_radius.y += sd.vel_conf.y * dt;
+            sd.pos_radius.z += sd.vel_conf.z * dt;
+        }
+        const uint32_t c = static_cast<uint32_t>(
+            pos_to_cell(sd.pos_radius.x, sd.pos_radius.y, sd.pos_radius.z,
+                        params_.domain_min, inv_cell, params_.grid_res));
+        scell[s]  = c;
+        slocal[s] = host_.surfel_cell_count[c]++;
+    }
+    uint32_t sum = 0;
+    for (uint32_t c = 0; c <= G; ++c) {
+        host_.surfel_cell_offset[c] = sum;
+        sum += host_.surfel_cell_count[c];
+    }
+    std::vector<SurfelDesc> sorted(S);
+    for (uint32_t s = 0; s < S; ++s) {
+        sorted[host_.surfel_cell_offset[scell[s]] + slocal[s]] = host_.surfels[s];
+    }
+    host_.surfels.swap(sorted);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3C: CPU Multi-Resolution Dynamic Foveation Split & Merge (FEAT_MULTI_RES)
+// Exact mass, center-of-mass, linear momentum & state conservation; Xu (2025) cooldown!
+// ---------------------------------------------------------------------------
+void SoftMatterSolver::cpu_multi_res_adapt(float dt) {
+    // Advect moving foveation ROIs
+    const uint32_t num_rois = params_.p3_counts.y;
+    for (uint32_t r = 0; r < num_rois; ++r) {
+        if (foveation_rois_[r].r_out_h_range.w >= 0.5f) {
+            foveation_rois_[r].center_r_in.x += foveation_rois_[r].vel_mode.x * dt;
+            foveation_rois_[r].center_r_in.y += foveation_rois_[r].vel_mode.y * dt;
+            foveation_rois_[r].center_r_in.z += foveation_rois_[r].vel_mode.z * dt;
+        }
+    }
+
+    const uint32_t N = host_.active_count;
+    if (N == 0) return;
+
+    const float h_min = params_.p3_multi_res.x;
+    const float h_max = params_.p3_multi_res.y;
+    const float split_ratio = params_.p3_multi_res.z;
+    const float merge_ratio = params_.p3_multi_res.w;
+    const uint32_t cooldown_init = params_.p3_counts.z;
+    const Int4 gres = params_.grid_res;
+    const float inv_cell = params_.cell_size_h.y;
+    const uint32_t flags = host_.feature_flags;
+    const uint32_t step_idx = static_cast<uint32_t>(params_.limits_time.w);
+
+    // Step 1: Decrement cooldowns, compute target mass & eligibility
+    std::vector<float> target_mass(N, 0.0f);
+    std::vector<uint8_t> merge_elig(N, 0u);
+    std::vector<uint8_t> split_elig(N, 0u);
+
+    for (uint32_t i = 0; i < N; ++i) {
+        const Uint4 mbf = host_.mat_body_flags[i];
+        uint32_t meta = host_.resolution_level[i];
+        uint32_t cd = res_get_cooldown(meta);
+        uint32_t bl = res_get_blend(meta);
+        if (cd > 0u) cd--;
+        if (bl > 0u) bl--;
+
+        const uint32_t mid = (mbf.x < palette_.count) ? mbf.x : 0u;
+        const float rho0 = sm_max(palette_.mats[mid].rest_density, 1e-3f);
+        float ht = h_min, mt = host_.vel_mass[i].w;
+        uint32_t lvl = 0u;
+        evaluate_foveation_target(host_.pos_h[i].x, host_.pos_h[i].y, host_.pos_h[i].z,
+                                  rho0, foveation_rois_, num_rois, h_min, h_max, ht, mt, lvl);
+        host_.resolution_level[i] = pack_res_meta(lvl, cd, bl);
+        target_mass[i] = mt;
+
+        // Soft-tissue guardrail (Zhang et al. 2019): only unbonded fluid particles split/merge!
+        const bool is_adaptable = ((mbf.w & PFLAG_ACTIVE) != 0u) &&
+                                  ((mbf.w & PFLAG_FLUID_PHASE) != 0u) &&
+                                  ((mbf.w & PFLAG_FIXED) == 0u);
+        if (is_adaptable && cd == 0u) {
+            const float mi = host_.vel_mass[i].w;
+            if (mi < merge_ratio * mt)      merge_elig[i] = 1u;
+            else if (mi > split_ratio * mt) split_elig[i] = 1u;
+        }
+    }
+
+    // Step 2: Deterministic mutual nearest-neighbor 2 -> 1 merge (order-independent!)
+    std::vector<uint32_t> partner(N, INVALID_INDEX);
+    for (uint32_t i = 0; i < N; ++i) {
+        if (!merge_elig[i]) continue;
+        const Float4 pi = host_.pos_h[i];
+        const Uint4 mbfi = host_.mat_body_flags[i];
+        const float mi = host_.vel_mass[i].w;
+        const int32_t cx = std::clamp(static_cast<int32_t>(std::floor((pi.x - params_.domain_min.x) * inv_cell)), 0, gres.x - 1);
+        const int32_t cy = std::clamp(static_cast<int32_t>(std::floor((pi.y - params_.domain_min.y) * inv_cell)), 0, gres.y - 1);
+        const int32_t cz = std::clamp(static_cast<int32_t>(std::floor((pi.z - params_.domain_min.z) * inv_cell)), 0, gres.z - 1);
+
+        uint32_t best_j = INVALID_INDEX;
+        float best_d2 = 1e18f;
+        uint32_t best_pid = INVALID_INDEX;
+
+        for (int32_t dz = -1; dz <= 1; ++dz) {
+            const int32_t nz = cz + dz; if (nz < 0 || nz >= gres.z) continue;
+            for (int32_t dy = -1; dy <= 1; ++dy) {
+                const int32_t ny = cy + dy; if (ny < 0 || ny >= gres.y) continue;
+                for (int32_t dx = -1; dx <= 1; ++dx) {
+                    const int32_t nx = cx + dx; if (nx < 0 || nx >= gres.x) continue;
+                    const uint32_t cell  = static_cast<uint32_t>((nz * gres.y + ny) * gres.x + nx);
+                    const uint32_t start = host_.cell_offset[cell];
+                    const uint32_t end   = start + host_.cell_count[cell];
+                    for (uint32_t j = start; j < end; ++j) {
+                        if (j == i || !merge_elig[j]) continue;
+                        const Uint4 mbfj = host_.mat_body_flags[j];
+                        if (mbfj.x != mbfi.x || mbfj.y != mbfi.y) continue;
+                        const float mj = host_.vel_mass[j].w;
+                        if (mi + mj > 1.35f * target_mass[i] || mi + mj > 1.35f * target_mass[j]) continue;
+                        const Float4 pj = host_.pos_h[j];
+                        const float rx = pi.x - pj.x, ry = pi.y - pj.y, rz = pi.z - pj.z;
+                        const float d2 = rx * rx + ry * ry + rz * rz;
+                        const float rmax = 0.85f * sm_min(pi.w, pj.w);
+                        if (d2 >= rmax * rmax) continue;
+                        const uint32_t pidj = host_.particle_id[j];
+                        if (d2 < best_d2 - 1e-12f || (std::fabs(d2 - best_d2) <= 1e-12f && pidj < best_pid)) {
+                            best_d2  = d2;
+                            best_j   = j;
+                            best_pid = pidj;
+                        }
+                    }
+                }
+            }
+        }
+        partner[i] = best_j;
+    }
+
+    // Pass 2a: Surviving particle (smaller particle_id) absorbs partner j (read-only on j -> race-free!)
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint32_t j = partner[i];
+        if (j == INVALID_INDEX || partner[j] != i) continue;
+        if (host_.particle_id[i] < host_.particle_id[j]) {
+            const float mi = host_.vel_mass[i].w;
+            const float mj = host_.vel_mass[j].w;
+            const float m_ab = mi + mj;
+            const float wi = mi / m_ab, wj = mj / m_ab;
+            const uint32_t mid = (host_.mat_body_flags[i].x < palette_.count) ? host_.mat_body_flags[i].x : 0u;
+            const float rho0 = sm_max(palette_.mats[mid].rest_density, 1e-3f);
+            const float h_ab = sm_clamp(2.0f * std::cbrt(m_ab / rho0), h_min, h_max);
+
+            host_.pos_h[i] = Float4{
+                wi * host_.pos_h[i].x + wj * host_.pos_h[j].x,
+                wi * host_.pos_h[i].y + wj * host_.pos_h[j].y,
+                wi * host_.pos_h[i].z + wj * host_.pos_h[j].z,
+                h_ab
+            };
+            host_.vel_mass[i] = Float4{
+                wi * host_.vel_mass[i].x + wj * host_.vel_mass[j].x,
+                wi * host_.vel_mass[i].y + wj * host_.vel_mass[j].y,
+                wi * host_.vel_mass[i].z + wj * host_.vel_mass[j].z,
+                m_ab
+            };
+            host_.vel_eval[i] = Float4{
+                wi * host_.vel_eval[i].x + wj * host_.vel_eval[j].x,
+                wi * host_.vel_eval[i].y + wj * host_.vel_eval[j].y,
+                wi * host_.vel_eval[i].z + wj * host_.vel_eval[j].z,
+                0.0f
+            };
+            if (flags & FEAT_STATE_DIFFUSION) {
+                for (uint32_t c = 0; c < host_.num_state_channels; ++c) {
+                    const size_t base = static_cast<size_t>(c) * host_.max_particles;
+                    host_.state_channels[base + i] = wi * host_.state_channels[base + i] + wj * host_.state_channels[base + j];
+                }
+            }
+            if (flags & FEAT_ELLIPSOIDAL) {
+                const float r0 = 0.5f * h_ab;
+                host_.orientation_quat[i] = Float4{0, 0, 0, 1};
+                host_.semi_axes[i]        = Float4{r0, r0, r0, 1.0f};
+            }
+            const uint32_t lvl = res_get_level(host_.resolution_level[i]);
+            host_.resolution_level[i] = pack_res_meta(lvl, cooldown_init, 4u);
+            total_merges_++;
+        }
+    }
+    // Pass 2b: Retire absorbed partner (larger particle_id) AFTER all survivors have read it!
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint32_t j = partner[i];
+        if (j == INVALID_INDEX || partner[j] != i) continue;
+        if (host_.particle_id[i] > host_.particle_id[j]) {
+            host_.mat_body_flags[i].w &= ~PFLAG_ACTIVE;
+            host_.vel_mass[i]          = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+
+    // Step 3: Deterministic conservative 1 -> 2 split (exact mass, CoM, momentum & state)
+    uint32_t new_count = N;
+    for (uint32_t i = 0; i < N; ++i) {
+        if (!split_elig[i] || new_count >= host_.max_particles) continue;
+        const float mi = host_.vel_mass[i].w;
+        const float m_half = 0.5f * mi;
+        const uint32_t mid = (host_.mat_body_flags[i].x < palette_.count) ? host_.mat_body_flags[i].x : 0u;
+        const float rho0 = sm_max(palette_.mats[mid].rest_density, 1e-3f);
+        const float h_new = sm_clamp(2.0f * std::cbrt(m_half / rho0), h_min, h_max);
+        const float delta = 0.16f * h_new;
+
+        const uint32_t pid = host_.particle_id[i];
+        const uint32_t axis = pid % 3u;
+        const float ox = (axis == 0u) ? delta : 0.0f;
+        const float oy = (axis == 1u) ? delta : 0.0f;
+        const float oz = (axis == 2u) ? delta : 0.0f;
+
+        const Float4 pi = host_.pos_h[i];
+        const uint32_t dst = new_count++;
+
+        host_.pos_h[i]   = Float4{pi.x - ox, pi.y - oy, pi.z - oz, h_new};
+        host_.pos_h[dst] = Float4{pi.x + ox, pi.y + oy, pi.z + oz, h_new};
+
+        const Float4 vi = host_.vel_mass[i];
+        host_.vel_mass[i]   = Float4{vi.x, vi.y, vi.z, m_half};
+        host_.vel_mass[dst] = Float4{vi.x, vi.y, vi.z, m_half};
+        host_.vel_eval[dst] = host_.vel_eval[i];
+        host_.force_density[dst] = host_.force_density[i];
+        host_.pressure_visc[dst] = host_.pressure_visc[i];
+        host_.mat_body_flags[dst] = host_.mat_body_flags[i];
+        // Deterministic thread-order-independent child particle_id for exact CPU-vs-CUDA parity!
+        host_.particle_id[dst] = 0x80000000u | (((pid * 2654435761u) ^ ((step_idx + 1u) * 2246822519u)) & 0x7FFFFFFFu);
+
+        if (flags & FEAT_STATE_DIFFUSION) {
+            for (uint32_t c = 0; c < host_.num_state_channels; ++c) {
+                const size_t base = static_cast<size_t>(c) * host_.max_particles;
+                host_.state_channels[base + dst] = host_.state_channels[base + i];
+            }
+        }
+        if (flags & FEAT_PHASE_CHANGE)    host_.phase_latent[dst] = host_.phase_latent[i];
+        if (flags & FEAT_ACTIVE_BEHAVIOUR) {
+            host_.active_react[dst] = host_.active_react[i];
+            host_.optical_brdf[dst] = host_.optical_brdf[i];
+        }
+        if (flags & FEAT_ELLIPSOIDAL) {
+            const float r0 = 0.5f * h_new;
+            host_.orientation_quat[i]   = Float4{0, 0, 0, 1};
+            host_.semi_axes[i]          = Float4{r0, r0, r0, 1.0f};
+            host_.orientation_quat[dst] = Float4{0, 0, 0, 1};
+            host_.semi_axes[dst]        = Float4{r0, r0, r0, 1.0f};
+        }
+        if (flags & FEAT_SURFEL_COUPLING) {
+            host_.surfel_binding[dst] = Uint4{INVALID_INDEX, 0u, 0u, 0u};
+        }
+        if (flags & FEAT_FIBROUS_SOLIDS) {
+            const uint32_t K = host_.max_bonds_per_particle;
+            const size_t base = static_cast<size_t>(dst) * K;
+            for (uint32_t b = 0; b < K; ++b) {
+                host_.bond_partner[base + b]    = INVALID_INDEX;
+                host_.bond_type_flags[base + b] = 0u;
+            }
+        }
+
+        const uint32_t lvl = res_get_level(host_.resolution_level[i]);
+        const uint32_t new_meta = pack_res_meta(lvl, cooldown_init, 4u);
+        host_.resolution_level[i]   = new_meta;
+        host_.resolution_level[dst] = new_meta;
+        total_splits_++;
+    }
+    host_.active_count = new_count;
+    params_.counts.x   = new_count;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3B: Forward SPMP -> SLAM Surfel Extraction & VTP Export
+// ---------------------------------------------------------------------------
+std::vector<SurfelDesc> SoftMatterSolver::extract_surface_surfels() const {
+    std::vector<SurfelDesc> out;
+    const uint32_t N = host_.active_count;
+    if (N == 0) return out;
+
+    const bool has_ellip = (host_.feature_flags & FEAT_ELLIPSOIDAL) != 0;
+    const bool has_st    = (host_.feature_flags & FEAT_SURFACE_TENSION) != 0;
+    const bool has_act   = (host_.feature_flags & FEAT_ACTIVE_BEHAVIOUR) != 0;
+
+    out.reserve(N / 4 + 16);
+    for (uint32_t i = 0; i < N; ++i) {
+        const Uint4 mbf = host_.mat_body_flags[i];
+        if (!(mbf.w & PFLAG_ACTIVE)) continue;
+        bool is_surf = (mbf.w & (PFLAG_SURFACE_PARTICLE | PFLAG_THIN_STRUCTURE |
+                                 PFLAG_FRACTURED_SURFACE | PFLAG_CUT_SURFACE)) != 0u;
+        if (!is_surf && has_st && host_.surface_normal[i].w > 0.15f) is_surf = true;
+        if (!is_surf && !has_ellip && !has_st) is_surf = true; // fallback when no surface tagger active
+        if (!is_surf) continue;
+
+        const Float4 p = host_.pos_h[i];
+        const Float4 v = host_.vel_mass[i];
+        const uint32_t mid = (mbf.x < palette_.count) ? mbf.x : 0u;
+        const MaterialClass& mat = palette_.mats[mid];
+
+        float r_maj = 0.5f * p.w;
+        float r_min = 0.5f * p.w;
+        float nx = 0.0f, ny = 1.0f, nz = 0.0f;
+
+        if (has_ellip) {
+            r_maj = host_.semi_axes[i].x;
+            r_min = host_.semi_axes[i].y;
+            float e1[3], e2[3], e3[3];
+            quat_to_mat3(host_.orientation_quat[i], e1, e2, e3);
+            nx = e3[0]; ny = e3[1]; nz = e3[2];
+        }
+        if (has_st && host_.surface_normal[i].w > 1e-4f) {
+            const float inv = 1.0f / host_.surface_normal[i].w;
+            const float snx = host_.surface_normal[i].x * inv;
+            const float sny = host_.surface_normal[i].y * inv;
+            const float snz = host_.surface_normal[i].z * inv;
+            if (has_ellip) {
+                // Orient ellipsoid e3 outward along surface normal
+                if (nx * snx + ny * sny + nz * snz < 0.0f) { nx = -nx; ny = -ny; nz = -nz; }
+            } else {
+                nx = snx; ny = sny; nz = snz;
+            }
+        }
+
+        Float4 brdf = has_act ? host_.optical_brdf[i]
+                              : Float4{mat.albedo_r, mat.albedo_g, mat.albedo_b, mat.roughness};
+
+        SurfelDesc sd{};
+        sd.pos_radius   = Float4{p.x, p.y, p.z, r_maj};
+        sd.normal_minor = Float4{nx, ny, nz, r_min};
+        sd.vel_conf     = Float4{v.x, v.y, v.z, 1.0f};
+        sd.albedo_rough = brdf;
+        sd.meta         = Uint4{mbf.y, mid, SFLAG_ACTIVE | SFLAG_PREDICTED, host_.particle_id[i]};
+        out.push_back(sd);
+    }
+    return out;
+}
+
+bool SoftMatterSolver::export_surfels_vtp(const std::string& path, const std::vector<SurfelDesc>& surfels) const {
+    std::ofstream out(path);
+    if (!out.is_open()) return false;
+    const size_t S = surfels.size();
+    out << "<?xml version=\"1.0\"?>\n"
+        << "<VTKFile type=\"PolyData\" version=\"0.1\" byte_order=\"LittleEndian\">\n"
+        << "  <PolyData>\n"
+        << "    <Piece NumberOfPoints=\"" << S << "\" NumberOfVerts=\"" << S
+        << "\" NumberOfLines=\"0\" NumberOfStrips=\"0\" NumberOfPolys=\"0\">\n"
+        << "      <Points><DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"ascii\">\n"
+        << std::setprecision(7);
+    for (const auto& s : surfels) out << s.pos_radius.x << " " << s.pos_radius.y << " " << s.pos_radius.z << "\n";
+    out << "      </DataArray></Points>\n      <Verts>\n"
+        << "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n";
+    for (size_t i = 0; i < S; ++i) out << i << " ";
+    out << "\n        </DataArray>\n        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n";
+    for (size_t i = 0; i < S; ++i) out << (i + 1) << " ";
+    out << "\n        </DataArray>\n      </Verts>\n      <PointData>\n"
+        << "        <DataArray type=\"Float32\" Name=\"Normals\" NumberOfComponents=\"3\" format=\"ascii\">\n";
+    for (const auto& s : surfels) out << s.normal_minor.x << " " << s.normal_minor.y << " " << s.normal_minor.z << "\n";
+    out << "        </DataArray>\n        <DataArray type=\"Float32\" Name=\"RadiusMajor\" format=\"ascii\">\n";
+    for (const auto& s : surfels) out << s.pos_radius.w << " ";
+    out << "\n        </DataArray>\n        <DataArray type=\"Float32\" Name=\"RadiusMinor\" format=\"ascii\">\n";
+    for (const auto& s : surfels) out << s.normal_minor.w << " ";
+    out << "\n        </DataArray>\n        <DataArray type=\"UInt32\" Name=\"ObjectID\" format=\"ascii\">\n";
+    for (const auto& s : surfels) out << s.meta.x << " ";
+    out << "\n        </DataArray>\n        <DataArray type=\"UInt32\" Name=\"SurfelFlags\" format=\"ascii\">\n";
+    for (const auto& s : surfels) out << s.meta.z << " ";
+    out << "\n        </DataArray>\n        <DataArray type=\"UInt8\" Name=\"AlbedoRGB\" NumberOfComponents=\"3\" format=\"ascii\">\n";
+    for (const auto& s : surfels) {
+        out << static_cast<int>(sm_clamp(s.albedo_rough.x * 255.0f, 0.0f, 255.0f)) << " "
+            << static_cast<int>(sm_clamp(s.albedo_rough.y * 255.0f, 0.0f, 255.0f)) << " "
+            << static_cast<int>(sm_clamp(s.albedo_rough.z * 255.0f, 0.0f, 255.0f)) << "\n";
+    }
+    out << "        </DataArray>\n      </PointData>\n    </Piece>\n  </PolyData>\n</VTKFile>\n";
+    return out.good();
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3D: SPMP Energy-Flow, Tactile Sensor & Multi-Res Telemetry
+// ---------------------------------------------------------------------------
+SpmpTelemetry SoftMatterSolver::compute_spmp_telemetry() const {
+    SpmpTelemetry t{};
+    t.stats = compute_stats();
+    t.total_splits = total_splits_;
+    t.total_merges = total_merges_;
+
+    const uint32_t N = host_.active_count;
+    const bool has_bonds = (host_.feature_flags & FEAT_FIBROUS_SOLIDS) != 0;
+    const bool has_diff  = (host_.feature_flags & FEAT_STATE_DIFFUSION) != 0;
+    const bool has_ellip = (host_.feature_flags & FEAT_ELLIPSOIDAL) != 0;
+    const bool has_surf  = (host_.feature_flags & FEAT_SURFEL_COUPLING) != 0;
+    const bool has_mr    = (host_.feature_flags & FEAT_MULTI_RES) != 0;
+
+    float h_lo = 1e9f, h_hi = 0.0f;
+    for (uint32_t i = 0; i < N; ++i) {
+        const Float4 p = host_.pos_h[i];
+        const Uint4 mbf = host_.mat_body_flags[i];
+        if (p.w < h_lo) h_lo = p.w;
+        if (p.w > h_hi) h_hi = p.w;
+        if (mbf.w & PFLAG_SURFACE_PARTICLE) t.surface_particle_count++;
+        if (has_ellip && host_.semi_axes[i].w <= 0.35f) t.thin_ellipsoid_count++;
+        if (has_surf && host_.surfel_binding[i].z != 0u) t.surfel_contact_count++;
+        if (has_mr) {
+            const uint32_t lvl = std::min(res_get_level(host_.resolution_level[i]), 3u);
+            t.level_counts[lvl]++;
+        }
+        if (mbf.w & PFLAG_SENSOR) {
+            TactileSensorReading r{};
+            r.particle_id       = host_.particle_id[i];
+            r.material_id       = mbf.x;
+            r.body_id           = mbf.y;
+            r.coupled_surfel_id = has_surf ? host_.surfel_binding[i].x : INVALID_INDEX;
+            r.position          = p;
+            r.force_pressure    = Float4{host_.force_density[i].x, host_.force_density[i].y,
+                                         host_.force_density[i].z, host_.pressure_visc[i].x};
+            const Float4 v = host_.vel_mass[i];
+            r.speed_m_s         = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+            r.temperature_K     = has_diff ? host_.state_channels[CHAN_TEMPERATURE * host_.max_particles + i]
+                                           : params_.ambient_params.x;
+            r.moisture          = (has_diff && host_.num_state_channels > CHAN_MOISTURE)
+                                ? host_.state_channels[CHAN_MOISTURE * host_.max_particles + i]
+                                : params_.ambient_params.y;
+            t.sensors.push_back(r);
+        }
+    }
+    t.min_h_m = (N > 0) ? h_lo : 0.0f;
+    t.max_h_m = (N > 0) ? h_hi : 0.0f;
+
+    // Sum elastic strain energy across undirected intact bonds (i < j)
+    if (has_bonds) {
+        const uint32_t K = host_.max_bonds_per_particle;
+        double e_bond = 0.0;
+        for (uint32_t i = 0; i < N; ++i) {
+            const Float4 pi = host_.pos_h[i];
+            const size_t base = static_cast<size_t>(i) * K;
+            for (uint32_t b = 0; b < K; ++b) {
+                const uint32_t j = host_.bond_partner[base + b];
+                if (j == INVALID_INDEX || j >= N || j <= i) continue;
+                const uint32_t tf = host_.bond_type_flags[base + b];
+                if (!(tf & BFLAG_INTACT)) continue;
+                const float L0 = host_.bond_restlen[base + b];
+                const float ks = host_.bond_stiffness[base + b];
+                const Float4 pj = host_.pos_h[j];
+                const float dx = pj.x - pi.x, dy = pj.y - pi.y, dz = pj.z - pi.z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const float ext = dist - L0;
+                const uint32_t bt = get_bond_type(tf);
+                if (bt == BOND_FIBRE_J_CURVE || bt == BOND_DUCTILE_FIBRE) {
+                    if (ext > 0.0f) e_bond += 0.5 * ks * ext * ext;
+                } else {
+                    e_bond += 0.5 * ks * ext * ext;
+                }
+            }
+        }
+        t.bond_elastic_energy_J = e_bond;
+    }
+    t.total_mech_energy_J = static_cast<double>(t.stats.kinetic_energy_J) +
+                            static_cast<double>(t.stats.potential_energy_J) +
+                            t.bond_elastic_energy_J;
+    return t;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3D: Golden Binary Snapshot Export & Verification (OpenCL / Vulkan Handoff)
+// ---------------------------------------------------------------------------
+namespace {
+struct GoldenHeader {
+    uint32_t magic;         // 'SMG3' = 0x33474D53
+    uint32_t version;       // 1
+    uint32_t active_count;
+    uint32_t feature_flags;
+    uint32_t max_bonds_per_particle;
+    uint32_t num_state_channels;
+};
+} // namespace
+
+bool SoftMatterSolver::export_golden_snapshot(const std::string& path) const {
+    std::ofstream out(path, std::ios::binary);
+    if (!out.is_open()) return false;
+    const uint32_t N = host_.active_count;
+    GoldenHeader hdr{0x33474D53u, 1u, N, host_.feature_flags, host_.max_bonds_per_particle, host_.num_state_channels};
+    out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    out.write(reinterpret_cast<const char*>(&params_), sizeof(params_));
+    if (N > 0) {
+        out.write(reinterpret_cast<const char*>(host_.pos_h.data()),          N * sizeof(Float4));
+        out.write(reinterpret_cast<const char*>(host_.vel_mass.data()),       N * sizeof(Float4));
+        out.write(reinterpret_cast<const char*>(host_.force_density.data()),  N * sizeof(Float4));
+        out.write(reinterpret_cast<const char*>(host_.pressure_visc.data()),  N * sizeof(Float4));
+        out.write(reinterpret_cast<const char*>(host_.mat_body_flags.data()), N * sizeof(Uint4));
+        out.write(reinterpret_cast<const char*>(host_.particle_id.data()),    N * sizeof(uint32_t));
+        if (host_.feature_flags & FEAT_STATE_DIFFUSION) {
+            for (uint32_t c = 0; c < host_.num_state_channels; ++c) {
+                const size_t base = static_cast<size_t>(c) * host_.max_particles;
+                out.write(reinterpret_cast<const char*>(host_.state_channels.data() + base), N * sizeof(float));
+            }
+        }
+        if (host_.feature_flags & FEAT_ELLIPSOIDAL) {
+            out.write(reinterpret_cast<const char*>(host_.orientation_quat.data()), N * sizeof(Float4));
+            out.write(reinterpret_cast<const char*>(host_.semi_axes.data()),        N * sizeof(Float4));
+        }
+        if (host_.feature_flags & FEAT_MULTI_RES) {
+            out.write(reinterpret_cast<const char*>(host_.resolution_level.data()), N * sizeof(uint32_t));
+        }
+    }
+    return out.good();
+}
+
+ParityReport SoftMatterSolver::verify_golden_snapshot(const std::string& path,
+                                                      const SoftMatterHostBuffers& test,
+                                                      float rel_tol,
+                                                      float abs_tol) {
+    ParityReport rep{};
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) { rep.passed = false; return rep; }
+
+    GoldenHeader hdr{};
+    SimParams sp{};
+    in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    in.read(reinterpret_cast<char*>(&sp), sizeof(sp));
+    if (!in.good() || hdr.magic != 0x33474D53u || hdr.version != 1u) {
+        rep.passed = false;
+        return rep;
+    }
+
+    SoftMatterHostBuffers ref{};
+    ref.allocate(std::max(hdr.active_count, 1u), 1u, hdr.feature_flags,
+                 hdr.max_bonds_per_particle, hdr.num_state_channels);
+    ref.active_count = hdr.active_count;
+    const uint32_t N = hdr.active_count;
+    if (N > 0) {
+        in.read(reinterpret_cast<char*>(ref.pos_h.data()),          N * sizeof(Float4));
+        in.read(reinterpret_cast<char*>(ref.vel_mass.data()),       N * sizeof(Float4));
+        in.read(reinterpret_cast<char*>(ref.force_density.data()),  N * sizeof(Float4));
+        in.read(reinterpret_cast<char*>(ref.pressure_visc.data()),  N * sizeof(Float4));
+        in.read(reinterpret_cast<char*>(ref.mat_body_flags.data()), N * sizeof(Uint4));
+        in.read(reinterpret_cast<char*>(ref.particle_id.data()),    N * sizeof(uint32_t));
+        if (hdr.feature_flags & FEAT_STATE_DIFFUSION) {
+            for (uint32_t c = 0; c < hdr.num_state_channels; ++c) {
+                const size_t base = static_cast<size_t>(c) * ref.max_particles;
+                in.read(reinterpret_cast<char*>(ref.state_channels.data() + base), N * sizeof(float));
+            }
+        }
+        if (hdr.feature_flags & FEAT_ELLIPSOIDAL) {
+            in.read(reinterpret_cast<char*>(ref.orientation_quat.data()), N * sizeof(Float4));
+            in.read(reinterpret_cast<char*>(ref.semi_axes.data()),        N * sizeof(Float4));
+        }
+        if (hdr.feature_flags & FEAT_MULTI_RES) {
+            in.read(reinterpret_cast<char*>(ref.resolution_level.data()), N * sizeof(uint32_t));
+        }
+    }
+    if (!in.good()) { rep.passed = false; return rep; }
+    // Disable bond partner comparison since golden snapshot checks particle fields across backends
+    ref.feature_flags &= ~FEAT_FIBROUS_SOLIDS;
+    return compare_parity(ref, test, rel_tol, abs_tol);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3D: State Cloning & Batched SPMP Hypothesis Rollouts
+// ---------------------------------------------------------------------------
+bool SoftMatterSolver::clone_state_to(SoftMatterSolver& dst, Backend dst_backend,
+                                      const MaterialPalette* override_palette) const {
+    SolverConfig c = cfg_;
+    c.backend = dst_backend;
+    const MaterialPalette& pal = override_palette ? *override_palette : palette_;
+    if (!dst.init(c, pal)) return false;
+
+    const uint32_t N = host_.active_count;
+    dst.host_.active_count = N;
+    dst.params_            = params_;
+    dst.params_.counts.x   = N;
+    dst.next_particle_id_  = next_particle_id_;
+    dst.blade_             = blade_;
+    std::memcpy(dst.emitters_, emitters_, sizeof(emitters_));
+    std::memcpy(dst.sinks_, sinks_, sizeof(sinks_));
+    std::memcpy(dst.foveation_rois_, foveation_rois_, sizeof(foveation_rois_));
+    std::memcpy(dst.emitter_accum_, emitter_accum_, sizeof(emitter_accum_));
+    std::memcpy(dst.emitter_sample_seq_, emitter_sample_seq_, sizeof(emitter_sample_seq_));
+
+    auto copy_n = [&](const auto& src_v, auto& dst_v, size_t count) {
+        if (!src_v.empty() && !dst_v.empty() && count > 0) {
+            std::copy(src_v.begin(), src_v.begin() + count, dst_v.begin());
+        }
+    };
+    copy_n(host_.pos_h,          dst.host_.pos_h,          N);
+    copy_n(host_.vel_mass,       dst.host_.vel_mass,       N);
+    copy_n(host_.vel_eval,       dst.host_.vel_eval,       N);
+    copy_n(host_.force_density,  dst.host_.force_density,  N);
+    copy_n(host_.pressure_visc,  dst.host_.pressure_visc,  N);
+    copy_n(host_.mat_body_flags, dst.host_.mat_body_flags, N);
+    copy_n(host_.particle_id,    dst.host_.particle_id,    N);
+
+    if (host_.feature_flags & FEAT_FIBROUS_SOLIDS) {
+        const size_t bn = static_cast<size_t>(N) * host_.max_bonds_per_particle;
+        copy_n(host_.bond_partner,    dst.host_.bond_partner,    bn);
+        copy_n(host_.bond_restlen,    dst.host_.bond_restlen,    bn);
+        copy_n(host_.bond_stiffness,  dst.host_.bond_stiffness,  bn);
+        copy_n(host_.bond_limit,      dst.host_.bond_limit,      bn);
+        copy_n(host_.bond_damping,    dst.host_.bond_damping,    bn);
+        copy_n(host_.bond_type_flags, dst.host_.bond_type_flags, bn);
+        if (host_.feature_flags & FEAT_PERMANENT_DEFORM) {
+            copy_n(host_.bond_damage,         dst.host_.bond_damage,         bn);
+            copy_n(host_.bond_plastic_strain, dst.host_.bond_plastic_strain, bn);
+        }
+    }
+    if (host_.feature_flags & FEAT_STATE_DIFFUSION) {
+        for (uint32_t ch = 0; ch < host_.num_state_channels; ++ch) {
+            const size_t off = static_cast<size_t>(ch) * host_.max_particles;
+            std::copy(host_.state_channels.begin() + off,
+                      host_.state_channels.begin() + off + N,
+                      dst.host_.state_channels.begin() + off);
+        }
+    }
+    if (host_.feature_flags & FEAT_PHASE_CHANGE) copy_n(host_.phase_latent, dst.host_.phase_latent, N);
+    if (host_.feature_flags & FEAT_ACTIVE_BEHAVIOUR) {
+        copy_n(host_.active_react, dst.host_.active_react, N);
+        copy_n(host_.optical_brdf, dst.host_.optical_brdf, N);
+    }
+    if (host_.feature_flags & FEAT_ELLIPSOIDAL) {
+        copy_n(host_.orientation_quat, dst.host_.orientation_quat, N);
+        copy_n(host_.semi_axes,        dst.host_.semi_axes,        N);
+    }
+    if (host_.feature_flags & FEAT_SURFEL_COUPLING) {
+        copy_n(host_.surfel_binding, dst.host_.surfel_binding, N);
+        dst.host_.surfels = host_.surfels;
+        dst.params_.p3_counts.x = static_cast<uint32_t>(dst.host_.surfels.size());
+    }
+    if (host_.feature_flags & FEAT_MULTI_RES) {
+        copy_n(host_.resolution_level, dst.host_.resolution_level, N);
+    }
+    return dst.upload_to_device();
+}
+
+std::vector<RolloutResult> run_batched_rollouts(
+    const SoftMatterSolver& base_state,
+    const std::vector<RolloutHypothesis>& hypotheses,
+    const std::vector<SurfelDesc>& observed_surfels,
+    int num_steps,
+    float dt,
+    Backend backend) {
+    std::vector<RolloutResult> results;
+    results.reserve(hypotheses.size());
+
+    // Precompute observed surfel centroid
+    double obs_cx = 0, obs_cy = 0, obs_cz = 0;
+    for (const auto& s : observed_surfels) {
+        obs_cx += s.pos_radius.x; obs_cy += s.pos_radius.y; obs_cz += s.pos_radius.z;
+    }
+    if (!observed_surfels.empty()) {
+        obs_cx /= observed_surfels.size();
+        obs_cy /= observed_surfels.size();
+        obs_cz /= observed_surfels.size();
+    }
+
+    for (const auto& hyp : hypotheses) {
+        SoftMatterSolver sim;
+        const MaterialPalette* pal_ptr = (hyp.palette.count > 0) ? &hyp.palette : nullptr;
+        base_state.clone_state_to(sim, backend, pal_ptr);
+        for (int s = 0; s < num_steps; ++s) sim.step(dt);
+        sim.download_to_host();
+
+        RolloutResult rr{};
+        rr.label             = hyp.label;
+        rr.telemetry         = sim.compute_spmp_telemetry();
+        rr.predicted_surfels = sim.extract_surface_surfels();
+
+        // Compute symmetric Chamfer distance between predicted & observed surfels
+        if (!observed_surfels.empty() && !rr.predicted_surfels.empty()) {
+            double sum_o2p = 0.0, sum_p2o = 0.0;
+            for (const auto& o : observed_surfels) {
+                float best = 1e18f;
+                for (const auto& p : rr.predicted_surfels) {
+                    const float dx = o.pos_radius.x - p.pos_radius.x;
+                    const float dy = o.pos_radius.y - p.pos_radius.y;
+                    const float dz = o.pos_radius.z - p.pos_radius.z;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < best) best = d2;
+                }
+                sum_o2p += std::sqrt(best);
+            }
+            for (const auto& p : rr.predicted_surfels) {
+                float best = 1e18f;
+                for (const auto& o : observed_surfels) {
+                    const float dx = o.pos_radius.x - p.pos_radius.x;
+                    const float dy = o.pos_radius.y - p.pos_radius.y;
+                    const float dz = o.pos_radius.z - p.pos_radius.z;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < best) best = d2;
+                }
+                sum_p2o += std::sqrt(best);
+            }
+            rr.surfel_chamfer_m = static_cast<float>(
+                0.5 * (sum_o2p / observed_surfels.size() + sum_p2o / rr.predicted_surfels.size()));
+
+            double pred_cx = 0, pred_cy = 0, pred_cz = 0;
+            for (const auto& p : rr.predicted_surfels) {
+                pred_cx += p.pos_radius.x; pred_cy += p.pos_radius.y; pred_cz += p.pos_radius.z;
+            }
+            pred_cx /= rr.predicted_surfels.size();
+            pred_cy /= rr.predicted_surfels.size();
+            pred_cz /= rr.predicted_surfels.size();
+            const double dcx = pred_cx - obs_cx, dcy = pred_cy - obs_cy, dcz = pred_cz - obs_cz;
+            rr.com_error_m = static_cast<float>(std::sqrt(dcx * dcx + dcy * dcy + dcz * dcz));
+        }
+        results.push_back(std::move(rr));
+    }
+    return results;
 }
 
 } // namespace sm

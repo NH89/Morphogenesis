@@ -17,6 +17,7 @@ namespace sm {
 static constexpr uint32_t MAX_MATERIALS          = 64;
 static constexpr uint32_t MAX_EMITTERS           = 16;
 static constexpr uint32_t MAX_SINKS              = 16;
+static constexpr uint32_t MAX_FOVEATION_ROIS     = 8;
 static constexpr uint32_t MAX_STATE_CHANNELS     = 8;
 static constexpr uint32_t INVALID_INDEX          = 0xFFFFFFFFu;
 static constexpr uint32_t DEFAULT_BONDS_PER_PART = 12;
@@ -78,6 +79,33 @@ enum ParticleFlag : uint32_t {
     PFLAG_GAS_PHASE         = 1u << 7,  // Currently behaving as gas / vapour
     PFLAG_BURNING           = 1u << 8,  // Active exothermic combustion
     PFLAG_COOKED            = 1u << 9,  // Thermally denatured / set
+    PFLAG_THIN_STRUCTURE    = 1u << 10, // Authored ellipsoidal thin sheet/membrane (advects orientation by vorticity)
+    PFLAG_SURFACE_PARTICLE  = 1u << 11, // Tagged near-surface particle (Yu & Turk 2013) -> emits predicted surfel
+};
+
+// Phase 3 multi-resolution per-particle metadata packing (fits inside resolution_level[i])
+SM_HD inline uint32_t pack_res_meta(uint32_t level, uint32_t cooldown = 0u, uint32_t blend = 0u) {
+    return (level & 0xFFu) | ((cooldown & 0xFFFFu) << 8) | ((blend & 0xFFu) << 24);
+}
+SM_HD inline uint32_t res_get_level(uint32_t m)    { return m & 0xFFu; }
+SM_HD inline uint32_t res_get_cooldown(uint32_t m) { return (m >> 8) & 0xFFFFu; }
+SM_HD inline uint32_t res_get_blend(uint32_t m)    { return (m >> 24) & 0xFFu; }
+
+// Phase 3 Surfel status flags (SurfelDesc::meta.z)
+enum SurfelFlag : uint32_t {
+    SFLAG_NONE      = 0u,
+    SFLAG_ACTIVE    = 1u << 0,
+    SFLAG_STATIC    = 1u << 1,  // Static SLAM scene surfel boundary
+    SFLAG_KINEMATIC = 1u << 2,  // Moving rigid object surfel (uses vel_conf.xyz)
+    SFLAG_OBSERVED  = 1u << 3,  // From camera/SLAM depth observation
+    SFLAG_PREDICTED = 1u << 4,  // Forward-predicted from SPMP surface particle
+};
+
+// Phase 3 configuration sub-flags (SimParams::p3_counts.w)
+enum Phase3SubFlag : uint32_t {
+    P3FLAG_NONE             = 0u,
+    P3FLAG_AUTO_PCA_ANISO   = 1u << 0,  // Compute Yu-Turk WPCA ellipsoids on free-surface particles
+    P3FLAG_ENABLE_ADAPT     = 1u << 1,  // Enable dynamic multi-res split/merge adaptation
 };
 
 // ---------------------------------------------------------------------------
@@ -292,6 +320,34 @@ struct alignas(16) CuttingBladeDesc {
 };
 
 // ---------------------------------------------------------------------------
+// Phase 3: Portable 2D Elliptical Gaussian Surfel (SLAM <-> SPMP Bridge)
+// Matches S3LAM (2025) & WebGPU Surfel GI (2026); 80 bytes, std140/std430 safe.
+// ---------------------------------------------------------------------------
+struct alignas(16) SurfelDesc {
+    Float4 pos_radius;        // (px, py, pz, r_major [m])
+    Float4 normal_minor;      // (nx, ny, nz, r_minor [m])  unit normal + minor radius
+    Float4 vel_conf;          // (vx, vy, vz, confidence [0..1])
+    Float4 albedo_rough;      // (albedo_r, albedo_g, albedo_b, roughness)
+    Uint4  meta;              // (object_id, material_id, SurfelFlag, bound_particle_id)
+};
+
+static_assert(sizeof(SurfelDesc) == 80 && alignof(SurfelDesc) == 16,
+              "SurfelDesc must be 80 bytes and 16-byte aligned");
+
+// ---------------------------------------------------------------------------
+// Phase 3: Dynamic Multi-Resolution Foveation ROI (Winchenbach 2020 / Xu 2025)
+// Linear-in-volume smooth sizing from inner_radius (h_min) to outer_radius (h_max).
+// ---------------------------------------------------------------------------
+struct alignas(16) FoveationDesc {
+    Float4 center_r_in;       // (cx, cy, cz, inner_radius [m])
+    Float4 r_out_h_range;     // (outer_radius [m], h_min [m], h_max [m], enabled_f)
+    Float4 vel_mode;          // (vx, vy, vz [m/s], mode_f [0=sphere])
+};
+
+static_assert(sizeof(FoveationDesc) == 48 && alignof(FoveationDesc) == 16,
+              "FoveationDesc must be 48 bytes and 16-byte aligned");
+
+// ---------------------------------------------------------------------------
 // Simulation Uniform Parameters (UBO / std140-std430 compatible POD)
 // ---------------------------------------------------------------------------
 struct alignas(16) SimParams {
@@ -310,10 +366,14 @@ struct alignas(16) SimParams {
     Float4 boundary_params;   // (wall_stiffness [N/m], wall_damping [N*s/m], wall_friction_mu, restitution)
     Float4 ambient_params;    // (ambient_temp_K, ambient_moisture, cfl_factor, xsph_eps)
     Float4 limits_time;       // (max_accel_diag [0=off], max_vel_diag [0=off], sim_time_s, step_index_f)
+
+    // Phase 3: Surfels, Ellipsoids & Multi-Resolution Foveation
+    Uint4  p3_counts;         // (num_surfels, num_foveation_rois, adapt_cooldown_steps, p3_subflags)
+    Float4 p3_multi_res;      // (h_min [m], h_max [m], split_mass_ratio, merge_mass_ratio)
 };
 
-static_assert(sizeof(SimParams) == 160 && alignof(SimParams) == 16,
-              "SimParams must be 160 bytes and 16-byte aligned");
+static_assert(sizeof(SimParams) == 192 && alignof(SimParams) == 16,
+              "SimParams must be 192 bytes and 16-byte aligned");
 
 // ---------------------------------------------------------------------------
 // Material Palette UBO container
