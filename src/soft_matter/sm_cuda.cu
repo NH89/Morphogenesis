@@ -96,18 +96,18 @@ __global__ void k_emit_particles(
 
     const uint32_t flags = params.features.x;
     if ((flags & FEAT_STATE_DIFFUSION) && state_channels != nullptr) {
-        const uint32_t max_p = params.counts.y;
-        const uint32_t C     = params.counts.w;
+        const size_t max_p = params.counts.y;
+        const uint32_t C   = params.counts.w;
         if (C > CHAN_TEMPERATURE) {
             const float T = (em.dir_temp.w > 0.0f) ? em.dir_temp.w : params.ambient_params.x;
-            state_channels[CHAN_TEMPERATURE * max_p + idx] = T;
+            state_channels[static_cast<size_t>(CHAN_TEMPERATURE) * max_p + idx] = T;
         }
         if (C > CHAN_MOISTURE) {
-            state_channels[CHAN_MOISTURE * max_p + idx] = em.mass_h_moist_acc.z;
+            state_channels[static_cast<size_t>(CHAN_MOISTURE) * max_p + idx] = em.mass_h_moist_acc.z;
         }
     }
     if ((flags & FEAT_FIBROUS_SOLIDS) && bond_partner != nullptr) {
-        const uint32_t base = idx * max_bonds_per_particle;
+        const size_t base = static_cast<size_t>(idx) * max_bonds_per_particle;
         for (uint32_t b = 0; b < max_bonds_per_particle; ++b) {
             bond_partner[base + b]    = INVALID_INDEX;
             bond_type_flags[base + b] = 0u;
@@ -220,8 +220,8 @@ __global__ void k_scatter_and_remap_bonds(
     if (i >= N) return;
     const uint32_t new_i = old_to_new[i];
     if (new_i >= new_active) return;
-    const uint32_t src_base = i * K;
-    const uint32_t dst_base = new_i * K;
+    const size_t src_base = static_cast<size_t>(i) * K;
+    const size_t dst_base = static_cast<size_t>(new_i) * K;
     for (uint32_t b = 0; b < K; ++b) {
         const uint32_t old_p = src_partner[src_base + b];
         uint32_t new_p = INVALID_INDEX;
@@ -449,8 +449,8 @@ __global__ void k_state_diffusion(
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
 
-    const uint32_t C      = params.counts.w;
-    const uint32_t stride = params.counts.y;
+    const uint32_t C    = params.counts.w;
+    const size_t stride = params.counts.y;
     const Float4 pi   = pos_h[i];
     const float  hi   = pi.w;
     const float  rhoi = force_density[i].w;
@@ -570,8 +570,8 @@ __global__ void k_phase_and_reactions(
     const bool has_diff   = (flags & FEAT_STATE_DIFFUSION) != 0 && state_channels != nullptr;
     const bool has_phase  = (flags & FEAT_PHASE_CHANGE) != 0 && phase_latent != nullptr;
     const bool has_act    = (flags & FEAT_ACTIVE_BEHAVIOUR) != 0 && active_react != nullptr;
-    const uint32_t stride = params.counts.y;
-    const uint32_t C      = params.counts.w;
+    const size_t stride = params.counts.y;
+    const uint32_t C    = params.counts.w;
 
     const uint32_t mid = mat_body_flags[i].x;
     const MaterialClass mat = mats[mid];
@@ -618,7 +618,7 @@ __global__ void k_apply_cutting(
     if (i >= N) return;
 
     const Float4 pi = pos_h[i];
-    const uint32_t base = i * K;
+    const size_t base = static_cast<size_t>(i) * K;
     const float r2_cut = blade.p1.w * blade.p1.w;
     bool particle_cut = false;
 
@@ -778,7 +778,7 @@ __global__ void k_compute_forces(
                             bool still_bonded = false;
                             if ((flags & FEAT_FIBROUS_SOLIDS) && bond_partner != nullptr) {
                                 const uint32_t K = params.counts.z;
-                                const uint32_t base = i * K;
+                                const size_t base = static_cast<size_t>(i) * K;
                                 for (uint32_t b = 0; b < K; ++b) {
                                     if (bond_partner[base + b] == j &&
                                         (bond_type_flags[base + b] & BFLAG_INTACT)) {
@@ -912,7 +912,7 @@ __global__ void k_compute_forces(
     // 2. Symmetric Gather-Only Anisotropic Fibrous, Hyper-Elastic, Plastic, Fracture & Muscle Bonds
     if ((flags & FEAT_FIBROUS_SOLIDS) && bond_partner != nullptr) {
         const uint32_t K = params.counts.z;
-        const uint32_t base = i * K;
+        const size_t base = static_cast<size_t>(i) * K;
         const bool has_deform = (flags & FEAT_PERMANENT_DEFORM) != 0 && bond_damage != nullptr;
         const bool has_phase  = (flags & FEAT_PHASE_CHANGE) != 0 && phase_latent != nullptr;
         const bool has_act    = (flags & FEAT_ACTIVE_BEHAVIOUR) != 0 && active_react != nullptr;

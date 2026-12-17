@@ -1456,6 +1456,54 @@ SoftMatterStats SoftMatterSolver::compute_stats() const {
 }
 
 // ---------------------------------------------------------------------------
+// Exact GPU VRAM Accounting (Including All Double-Buffered Ping-Pong Arrays)
+// ---------------------------------------------------------------------------
+size_t SoftMatterSolver::bytes_per_particle_gpu(uint32_t feature_flags,
+                                                uint32_t max_bonds_per_particle,
+                                                uint32_t num_state_channels) {
+    uint32_t flags = feature_flags;
+    if (flags & FEAT_PHASE_CHANGE)     flags |= FEAT_STATE_DIFFUSION;
+    if (flags & FEAT_PERMANENT_DEFORM) flags |= FEAT_FIBROUS_SOLIDS;
+
+    // Core double-buffered particle SoA:
+    // 6x Float4/Uint4 ping-pong (6 * 2 * 16 = 192 B)
+    // + particle_id ping-pong (2 * 4 = 8 B)
+    // + grid_cell, grid_local_idx, old_to_new (3 * 4 = 12 B)
+    size_t bpp = 212;
+
+    if (flags & FEAT_NON_NEWTONIAN)   bpp += 2 * sizeof(float);   // 8 B
+    if (flags & FEAT_SURFACE_TENSION) bpp += 2 * sizeof(Float4);  // 32 B
+    if (flags & FEAT_STATE_DIFFUSION) {
+        const uint32_t C = std::min(std::max(num_state_channels, 2u), MAX_STATE_CHANNELS);
+        bpp += 2 * static_cast<size_t>(C) * sizeof(float);        // 8*C B (16 B for C=2)
+    }
+    if (flags & FEAT_PHASE_CHANGE)    bpp += 2 * sizeof(Float4);  // 32 B
+    if (flags & FEAT_ACTIVE_BEHAVIOUR)bpp += 4 * sizeof(Float4);  // 64 B (active_react + optical_brdf)
+    if (flags & FEAT_FIBROUS_SOLIDS) {
+        // 6 arrays (partner, restlen, stiffness, limit, damping, type_flags) * 4 B * 2 (ping-pong) = 48 B/slot
+        bpp += static_cast<size_t>(max_bonds_per_particle) * 48;
+        if (flags & FEAT_PERMANENT_DEFORM) {
+            // 2 arrays (damage, plastic) * 4 B * 2 (ping-pong) = 16 B/slot
+            bpp += static_cast<size_t>(max_bonds_per_particle) * 16;
+        }
+    }
+    return bpp;
+}
+
+size_t SoftMatterSolver::estimate_device_bytes(uint32_t max_particles,
+                                               uint32_t total_cells,
+                                               uint32_t feature_flags,
+                                               uint32_t max_bonds_per_particle,
+                                               uint32_t num_state_channels) {
+    const size_t bpp = bytes_per_particle_gpu(feature_flags, max_bonds_per_particle, num_state_channels);
+    const size_t particle_bytes = static_cast<size_t>(max_particles) * bpp;
+    // cell_count + cell_offset (size G+1) + ~4 B/cell Thrust exclusive_scan temporary workspace
+    const size_t grid_bytes = (static_cast<size_t>(total_cells) + 1) * (2 * sizeof(uint32_t) + sizeof(uint32_t));
+    const size_t const_bytes = MAX_MATERIALS * sizeof(MaterialClass) + MAX_SINKS * sizeof(SinkDesc) + 64;
+    return particle_bytes + grid_bytes + const_bytes;
+}
+
+// ---------------------------------------------------------------------------
 // Zero-Dependency ASCII VTK XML PolyData (.vtp) Exporter (Particles + Bonds)
 // ---------------------------------------------------------------------------
 bool SoftMatterSolver::export_vtp(const std::string& path) const {

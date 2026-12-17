@@ -851,6 +851,190 @@ void demo_muscle_burn_cook(const fs::path& out_root, Backend backend) {
     if (!ht.print_and_ok()) g_health_failures++;
 }
 
+// ===========================================================================
+// Demo 09: Peri-Tendon Local Hyper-Elastic Shear (Thesis Ch. 7, 1000% Shear & Recoil)
+// Anatomically continuous tendon sheath tunnel + long inner fibrous tendon +
+// compliant SEBS hyper-elastic peri-tendon cuff shearing to 1000% and recoiling!
+// ===========================================================================
+void demo_peritendon_shear(const fs::path& out_root, Backend backend) {
+    std::printf("\n[Demo 09] Peri-Tendon Local Hyper-Elastic Shear (1000%% Shear & Elastic Recoil)\n");
+    PvdSeries pvd;
+    pvd.init(out_root, "09_peritendon_shear");
+
+    const float dx = 0.005f, h = 0.010f;
+    const float m  = 1000.0f * dx * dx * dx;
+    const int nz = 3;
+    const int nx_sheath = 8;   // 4 cm outer tendon sheath anchor
+    const int nx_tendon = 8;   // 4 cm stiff inner tendon core (Warren-truss braced)
+    const int gel_i0    = 0;   // full-length SEBS peri-tendon gel lamina (matches Test 5)
+    const int nx_gel    = 8;
+    const float t_gap = 2.0f * dx;
+    const float target_excursion = 10.0f * t_gap; // 0.100 m = 1000% local shear strain
+
+    MaterialPalette pal{};
+    pal.mats[0] = make_default_solid(1060.0f, 5.0e4f); // Outer tendon sheath
+    pal.mats[0].eos_stiffness = 2.0e3f; pal.mats[0].viscosity = 0.03f;
+    pal.mats[1] = make_default_solid(1060.0f, 5.0e3f); // Compliant SEBS peri-tendon gel
+    pal.mats[1].eos_stiffness = 2.0e3f; pal.mats[1].viscosity = 0.02f; pal.mats[1].hyperelastic_c1 = 0.25f;
+    pal.mats[2] = make_default_solid(1060.0f, 1.0e5f); // Stiff fibrous inner tendon
+    pal.mats[2].eos_stiffness = 2.0e3f; pal.mats[2].viscosity = 0.03f;
+    pal.mats[2].toe_strain = 0.02f; pal.mats[2].toe_stiffness_ratio = 0.20f;
+    pal.count = 3;
+
+    SolverConfig cfg{};
+    cfg.backend = backend;
+    cfg.max_particles = 1024;
+    cfg.max_bonds_per_particle = 12;
+    cfg.feature_flags = FEAT_FLUID_SPH | FEAT_FIBROUS_SOLIDS;
+    cfg.domain_min = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+    cfg.domain_max = Float4{0.26f, 0.09f, 0.06f, 0.0f};
+    cfg.gravity    = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+    cfg.smoothing_radius = h;
+
+    SoftMatterSolver s;
+    s.init(cfg, pal);
+
+    const float x0 = 0.02f, y0 = 0.025f, z0 = 0.025f;
+    std::vector<uint32_t> sheath_bot(nx_sheath * nz), sheath_top(nx_sheath * nz);
+    std::vector<uint32_t> gel_bot(nx_gel * nz), gel_top(nx_gel * nz);
+    std::vector<uint32_t> ten_bot(nx_tendon * nz), ten_top(nx_tendon * nz);
+
+    for (int iz = 0; iz < nz; ++iz) {
+        for (int ix = 0; ix < nx_sheath; ++ix) {
+            sheath_bot[iz * nx_sheath + ix] = s.add_particle(x0 + ix * dx, y0 + 0 * dx, z0 + iz * dx,
+                                                             0, 0, 0, m, h, 0, 1, 0, PFLAG_ACTIVE | PFLAG_FIXED);
+            sheath_top[iz * nx_sheath + ix] = s.add_particle(x0 + ix * dx, y0 + 5 * dx, z0 + iz * dx,
+                                                             0, 0, 0, m, h, 0, 1, 0, PFLAG_ACTIVE | PFLAG_FIXED);
+        }
+        for (int ig = 0; ig < nx_gel; ++ig) {
+            const int ix = gel_i0 + ig;
+            gel_bot[iz * nx_gel + ig] = s.add_particle(x0 + ix * dx, y0 + 1 * dx, z0 + iz * dx,
+                                                       0, 0, 0, m, h, 1, 1, 1, PFLAG_ACTIVE);
+            gel_top[iz * nx_gel + ig] = s.add_particle(x0 + ix * dx, y0 + 4 * dx, z0 + iz * dx,
+                                                       0, 0, 0, m, h, 1, 1, 1, PFLAG_ACTIVE);
+        }
+        for (int ix = 0; ix < nx_tendon; ++ix) {
+            const uint32_t fl = (ix == nx_tendon - 1) ? (PFLAG_ACTIVE | PFLAG_FIXED) : PFLAG_ACTIVE;
+            ten_bot[iz * nx_tendon + ix] = s.add_particle(x0 + ix * dx, y0 + 2 * dx, z0 + iz * dx,
+                                                          0, 0, 0, m, h, 2, 1, 2, fl);
+            ten_top[iz * nx_tendon + ix] = s.add_particle(x0 + ix * dx, y0 + 3 * dx, z0 + iz * dx,
+                                                          0, 0, 0, m, h, 2, 1, 2, fl);
+        }
+    }
+
+    const float diag = dx * std::sqrt(2.0f);
+    // Inner stiff tendon core bonds (isotropic elastic matrix resisting both tensile pull & compressive recoil)
+    for (int iz = 0; iz < nz; ++iz) {
+        for (int ix = 0; ix < nx_tendon; ++ix) {
+            const uint32_t tb = ten_bot[iz * nx_tendon + ix];
+            const uint32_t tt = ten_top[iz * nx_tendon + ix];
+            s.add_symmetric_bond(tb, tt, dx, 300.0f, 5.0f, 0.12f, BOND_ISOTROPIC_ELASTIC);
+            if (ix + 1 < nx_tendon) {
+                const uint32_t tb_r = ten_bot[iz * nx_tendon + (ix + 1)];
+                const uint32_t tt_r = ten_top[iz * nx_tendon + (ix + 1)];
+                s.add_symmetric_bond(tb, tb_r, dx, 600.0f, 5.0f, 0.20f, BOND_ISOTROPIC_ELASTIC);
+                s.add_symmetric_bond(tt, tt_r, dx, 600.0f, 5.0f, 0.20f, BOND_ISOTROPIC_ELASTIC);
+                // Alternating Warren-truss diagonals: zero crossing, zero chiral bending bias during recoil!
+                if ((ix & 1) == 0) s.add_symmetric_bond(tb, tt_r, diag, 240.0f, 5.0f, 0.12f, BOND_ISOTROPIC_ELASTIC);
+                else               s.add_symmetric_bond(tt, tb_r, diag, 240.0f, 5.0f, 0.12f, BOND_ISOTROPIC_ELASTIC);
+            }
+            if (iz + 1 < nz) {
+                const uint32_t tb_z = ten_bot[(iz + 1) * nx_tendon + ix];
+                const uint32_t tt_z = ten_top[(iz + 1) * nx_tendon + ix];
+                s.add_symmetric_bond(tb, tb_z, dx, 300.0f, 5.0f, 0.12f, BOND_ISOTROPIC_ELASTIC);
+                s.add_symmetric_bond(tt, tt_z, dx, 300.0f, 5.0f, 0.12f, BOND_ISOTROPIC_ELASTIC);
+                if ((iz & 1) == 0) s.add_symmetric_bond(tb, tt_z, diag, 200.0f, 5.0f, 0.10f, BOND_ISOTROPIC_ELASTIC);
+                else               s.add_symmetric_bond(tt, tb_z, diag, 200.0f, 5.0f, 0.10f, BOND_ISOTROPIC_ELASTIC);
+                if (ix + 1 < nx_tendon) {
+                    s.add_symmetric_bond(tb, ten_bot[(iz + 1) * nx_tendon + (ix + 1)], diag, 200.0f, 5.0f, 0.10f, BOND_ISOTROPIC_ELASTIC);
+                    s.add_symmetric_bond(tt, ten_top[(iz + 1) * nx_tendon + (ix + 1)], diag, 200.0f, 5.0f, 0.10f, BOND_ISOTROPIC_ELASTIC);
+                }
+            }
+        }
+        // Compliant SEBS hyper-elastic peri-tendon cuff bonds (sheath <-> gel <-> tendon)
+        for (int ig = 0; ig < nx_gel; ++ig) {
+            const int ix = gel_i0 + ig;
+            const uint32_t gb = gel_bot[iz * nx_gel + ig];
+            const uint32_t gt = gel_top[iz * nx_gel + ig];
+            // f_el >> |f_damp| throughout both 1000% flexion & relaxation so shear bonds never buckle in compression!
+            s.add_symmetric_bond(sheath_bot[iz * nx_sheath + ix], gb, dx, 2.0f, 20.0f, 0.010f, BOND_HYPERELASTIC_GEL);
+            s.add_symmetric_bond(gb, ten_bot[iz * nx_tendon + ix],    dx, 2.0f, 20.0f, 0.010f, BOND_HYPERELASTIC_GEL);
+            s.add_symmetric_bond(ten_top[iz * nx_tendon + ix], gt,    dx, 2.0f, 20.0f, 0.010f, BOND_HYPERELASTIC_GEL);
+            s.add_symmetric_bond(gt, sheath_top[iz * nx_sheath + ix], dx, 2.0f, 20.0f, 0.010f, BOND_HYPERELASTIC_GEL);
+            if (ig + 1 < nx_gel) {
+                s.add_symmetric_bond(gb, gel_bot[iz * nx_gel + (ig + 1)], dx, 12.0f, 20.0f, 0.020f, BOND_HYPERELASTIC_GEL);
+                s.add_symmetric_bond(gt, gel_top[iz * nx_gel + (ig + 1)], dx, 12.0f, 20.0f, 0.020f, BOND_HYPERELASTIC_GEL);
+            }
+            if (iz + 1 < nz) {
+                s.add_symmetric_bond(gb, gel_bot[(iz + 1) * nx_gel + ig], dx, 12.0f, 20.0f, 0.020f, BOND_HYPERELASTIC_GEL);
+                s.add_symmetric_bond(gt, gel_top[(iz + 1) * nx_gel + ig], dx, 12.0f, 20.0f, 0.020f, BOND_HYPERELASTIC_GEL);
+            }
+        }
+    }
+
+    HealthThresholds th{};
+    // Under 1000% simple shear (84.3 deg tilt), parallel sheared strands pack to <0.10*dx; 0.01*dx detects true crossings (d -> 0)
+    th.bond_crossing_ratio = 0.01f;
+    DemoHealthTracker ht; ht.init(s, dx, th);
+    s.upload_to_device();
+
+    const float dt = 1.0e-4f;
+    const int pull_frames   = 50; // smooth flexor glide to 1000% local peri-tendon shear
+    const int hold_frames   = 5;  // hold at 1000% shear
+    const int relax_frames  = 50; // physiological flexor relaxation down to 150% shear
+    const int recoil_frames = 20; // completely free unrestrained elastic recoil to 0% rest
+    const int total_frames  = pull_frames + hold_frames + relax_frames + recoil_frames;
+    const int substeps      = 40; // 4 ms per frame
+    const float pull_x_end_0 = x0 + (nx_tendon - 1) * dx;
+
+    for (int f = 0; f <= total_frames; ++f) {
+        if (f > 0) {
+            for (int c = 0; c < 4; ++c) { // 4 smooth kinematic sub-ramps per frame
+                const int step_idx    = (f - 1) * 4 + c + 1;
+                const int pull_steps  = pull_frames * 4;
+                const int hold_end    = (pull_frames + hold_frames) * 4;
+                const int relax_end   = (pull_frames + hold_frames + relax_frames) * 4;
+                if (step_idx <= relax_end) {
+                    s.download_to_host();
+                    float disp = target_excursion;
+                    float vx   = 0.0f;
+                    if (step_idx <= pull_steps) {
+                        const float u = static_cast<float>(step_idx) / static_cast<float>(pull_steps);
+                        disp = target_excursion * 0.5f * (1.0f - std::cos(3.14159265f * u));
+                        vx   = target_excursion * 0.5f * (3.14159265f / (pull_frames * substeps * dt)) * std::sin(3.14159265f * u);
+                    } else if (step_idx > hold_end) {
+                        const float u = static_cast<float>(step_idx - hold_end) / static_cast<float>(relax_frames * 4);
+                        const float release_span = 0.85f * target_excursion;
+                        disp = target_excursion - release_span * 0.5f * (1.0f - std::cos(3.14159265f * u));
+                        vx   = -release_span * 0.5f * (3.14159265f / (relax_frames * substeps * dt)) * std::sin(3.14159265f * u);
+                    }
+                    for (uint32_t i = 0; i < s.active_count(); ++i) {
+                        auto& mbf = s.host().mat_body_flags[i];
+                        if (mbf.x == 2u && (mbf.w & PFLAG_FIXED)) {
+                            s.set_particle_fixed_pos(i, pull_x_end_0 + disp, s.host().pos_h[i].y, s.host().pos_h[i].z, vx, 0, 0);
+                        }
+                    }
+                    s.upload_to_device();
+                } else if (step_idx == relax_end + 1) {
+                    s.download_to_host();
+                    for (uint32_t i = 0; i < s.active_count(); ++i) {
+                        auto& mbf = s.host().mat_body_flags[i];
+                        if (mbf.x == 2u && (mbf.w & PFLAG_FIXED)) mbf.w &= ~PFLAG_FIXED;
+                    }
+                    s.upload_to_device();
+                }
+                for (int k = 0; k < substeps / 4; ++k) s.step(dt);
+            }
+        }
+        s.download_to_host();
+        ht.check_frame(s, dt, f);
+        s.export_vtp(pvd.next_frame_path(f, f * substeps * dt));
+    }
+    pvd.write_pvd();
+    std::printf("  Wrote %d frames (%u particles) -> %s\n", total_frames + 1, s.active_count(), (pvd.dir / "09_peritendon_shear.pvd").c_str());
+    if (!ht.print_and_ok()) g_health_failures++;
+}
+
 void write_paraview_readme(const fs::path& out_root) {
     std::ofstream out(out_root / "README_PARAVIEW.txt");
     out << "SoftMatterCore ParaView Demonstration Guide (v0.2.1)\n"
@@ -879,13 +1063,18 @@ void write_paraview_readme(const fs::path& out_root) {
         << "  - Color by: PhaseState (0=solid, 1=fluid, 2=gas) or Temperature_K\n\n"
         << "08_muscle_burn_cook/08_muscle_burn_cook.pvd\n"
         << "  - Feature: Top = Hill-type muscle contraction, Mid = Exothermic burning flame front, Bot = Cooking slab\n"
-        << "  - Color by: AlbedoRGB (uncheck 'Map Scalars' for true charring/browning colors!), Temperature_K, or Moisture\n";
+        << "  - Color by: AlbedoRGB (uncheck 'Map Scalars' for true charring/browning colors!), Temperature_K, or Moisture\n\n"
+        << "09_peritendon_shear/09_peritendon_shear.pvd\n"
+        << "  - Feature: Stiff inner fibrous tendon (Mat 2) gliding inside compliant SEBS hyper-elastic peri-tendon gel (Mat 1)\n"
+        << "             anchored to outer tendon sheath (Mat 0) to 1000%% local shear strain, then recoiling elastically!\n"
+        << "  - Color by: MaterialID (points) and BondStrain (lines)\n";
 }
 
 void print_usage(const char* prog) {
     std::printf("Usage: %s [--out <dir>] [--cpu] [--demo <name|all>]\n"
                 "  Demos: dam_break, tap_and_drain, droplet_wetting, incline_friction,\n"
-                "         scalpel_cut, plastic_and_tear, pcl_melt_and_boil, muscle_burn_cook, all\n", prog);
+                "         scalpel_cut, plastic_and_tear, pcl_melt_and_boil, muscle_burn_cook,\n"
+                "         peritendon_shear, all\n", prog);
 }
 
 } // namespace
@@ -924,6 +1113,7 @@ int main(int argc, char** argv) {
     if (want("plastic_and_tear"))  demo_plastic_and_tear(out_root, backend);
     if (want("pcl_melt_and_boil")) demo_pcl_melt_and_boil(out_root, backend);
     if (want("muscle_burn_cook"))  demo_muscle_burn_cook(out_root, backend);
+    if (want("peritendon_shear"))  demo_peritendon_shear(out_root, backend);
 
     const auto t1 = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(t1 - t0).count();

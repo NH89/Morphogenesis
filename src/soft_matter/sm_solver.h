@@ -92,6 +92,16 @@ public:
     // Compute aggregate physical statistics from current host state
     SoftMatterStats compute_stats() const;
 
+    // Exact GPU VRAM budget calculation (including double-buffered ping-pong arrays & grid)
+    static size_t bytes_per_particle_gpu(uint32_t feature_flags,
+                                         uint32_t max_bonds_per_particle = DEFAULT_BONDS_PER_PART,
+                                         uint32_t num_state_channels = 2);
+    static size_t estimate_device_bytes(uint32_t max_particles,
+                                        uint32_t total_cells,
+                                        uint32_t feature_flags,
+                                        uint32_t max_bonds_per_particle = DEFAULT_BONDS_PER_PART,
+                                        uint32_t num_state_channels = 2);
+
     // Write ASCII VTK XML PolyData (.vtp) with zero VTK library dependency
     bool export_vtp(const std::string& path) const;
 

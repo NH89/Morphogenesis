@@ -45,6 +45,10 @@ struct HealthThresholds {
     float bond_crossing_ratio    = 0.12f;    // non-adjacent intact bonds closer than ratio * dx_ref
     bool  check_bond_inversion   = true;
     bool  check_bond_crossing    = true;
+
+    // Performance caps for multi-million-particle large-scale runs (0 = full exact scan)
+    uint32_t max_nn_samples      = 0;        // >0: strided O(N) spatial-hash NN check over up to M particles
+    uint32_t max_crossing_bonds  = 0;        // >0: check bond crossings on up to M strided bonds
 };
 
 // ---------------------------------------------------------------------------
@@ -95,7 +99,9 @@ struct HealthReport {
 // ---------------------------------------------------------------------------
 class HealthMonitor {
 public:
-    void capture_reference(const SoftMatterSolver& solver, float explicit_dx_ref = 0.0f);
+    void capture_reference(const SoftMatterSolver& solver,
+                           float explicit_dx_ref = 0.0f,
+                           uint32_t max_ref_triads = 0);
 
     HealthReport check(const SoftMatterSolver& solver,
                        float dt = 0.0f,

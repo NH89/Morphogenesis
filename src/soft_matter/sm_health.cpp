@@ -19,15 +19,15 @@ inline bool is_finite4(const Float4& v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
 }
 
-// Compute nearest-neighbor distances via uniform spatial hash (O(N))
+// Compute nearest-neighbor distances via uniform spatial hash (O(N); supports strided sampling for multi-M runs)
 void compute_nn_distances(const SoftMatterHostBuffers& h,
                           const SimParams& params,
-                          std::vector<float>& out_nn) {
+                          std::vector<float>& out_nn,
+                          uint32_t max_samples = 0) {
     const uint32_t N = h.active_count;
     out_nn.assign(N, 1e9f);
     if (N < 2) return;
 
-    // Build a temporary spatial hash using cell_size = params.cell_size_h.x
     const Int4 gres = params.grid_res;
     const uint32_t G = static_cast<uint32_t>(gres.w);
     const float inv_cell = params.cell_size_h.y;
@@ -51,7 +51,8 @@ void compute_nn_distances(const SoftMatterHostBuffers& h,
         order[cur[pcell[i]]++] = i;
     }
 
-    for (uint32_t i = 0; i < N; ++i) {
+    const uint32_t stride = (max_samples > 0 && N > max_samples) ? (N / max_samples) : 1u;
+    for (uint32_t i = 0; i < N; i += stride) {
         const Float4 pi = h.pos_h[i];
         if (!is_finite3(pi)) continue;
         const int32_t cx = std::clamp(static_cast<int32_t>(std::floor((pi.x - params.domain_min.x) * inv_cell)), 0, gres.x - 1);
@@ -125,7 +126,9 @@ std::string HealthReport::summary() const {
     return oss.str();
 }
 
-void HealthMonitor::capture_reference(const SoftMatterSolver& solver, float explicit_dx_ref) {
+void HealthMonitor::capture_reference(const SoftMatterSolver& solver,
+                                      float explicit_dx_ref,
+                                      uint32_t max_ref_triads) {
     ref_triads_.clear();
     const auto& h = solver.host();
     const uint32_t N = h.active_count;
@@ -134,9 +137,9 @@ void HealthMonitor::capture_reference(const SoftMatterSolver& solver, float expl
         dx_ref_ = explicit_dx_ref;
     } else if (N >= 2) {
         std::vector<float> nn;
-        compute_nn_distances(h, solver.params(), nn);
+        compute_nn_distances(h, solver.params(), nn, N > 200000u ? 100000u : 0u);
         std::vector<float> valid;
-        valid.reserve(N);
+        valid.reserve(std::min<uint32_t>(N, 200000u));
         for (float d : nn) {
             if (d > 1e-9f && d < 1e8f) valid.push_back(d);
         }
@@ -150,11 +153,12 @@ void HealthMonitor::capture_reference(const SoftMatterSolver& solver, float expl
         dx_ref_ = 0.5f * solver.params().cell_size_h.z;
     }
 
-    // Record reference orthogonal 3D bond triads for solid inversion & Jacobian tracking
+    // Record reference orthogonal 3D bond triads (strided cleanly when max_ref_triads > 0)
     if (!(h.feature_flags & FEAT_FIBROUS_SOLIDS) || N == 0) return;
 
     const uint32_t K = h.max_bonds_per_particle;
-    for (uint32_t i = 0; i < N; ++i) {
+    const uint32_t p_stride = (max_ref_triads > 0 && N > max_ref_triads) ? (N / max_ref_triads) : 1u;
+    for (uint32_t i = 0; i < N; i += p_stride) {
         const Float4 pi = h.pos_h[i];
         const size_t base = static_cast<size_t>(i) * K;
         std::vector<std::pair<float, uint32_t>> nbrs;
@@ -272,12 +276,12 @@ HealthReport HealthMonitor::check(const SoftMatterSolver& solver,
     // -----------------------------------------------------------------------
     // 2. Volume Collapse of Weakly Compressible Solids & Liquids
     // -----------------------------------------------------------------------
-    // 2a. Nearest-neighbor spacing collapse (O(N) spatial hash)
+    // 2a. Nearest-neighbor spacing collapse (O(N) spatial hash; strided when max_nn_samples > 0)
     if (thresh.check_nn_collapse && N >= 2) {
         std::vector<float> nn;
-        compute_nn_distances(h, params, nn);
+        compute_nn_distances(h, params, nn, thresh.max_nn_samples);
         std::vector<float> valid_ratios;
-        valid_ratios.reserve(N);
+        valid_ratios.reserve(thresh.max_nn_samples > 0 ? std::min(N, thresh.max_nn_samples + 1024u) : N);
         float min_r = 1e9f;
         for (uint32_t i = 0; i < N; ++i) {
             if (h.mat_body_flags[i].w & PFLAG_GAS_PHASE) continue;
@@ -322,17 +326,46 @@ HealthReport HealthMonitor::check(const SoftMatterSolver& solver,
     if (h.feature_flags & FEAT_FIBROUS_SOLIDS) {
         const uint32_t K = h.max_bonds_per_particle;
 
-        // Map persistent particle_id -> current sorted index & build intact edge set
-        std::unordered_map<uint32_t, uint32_t> pid_to_idx;
-        pid_to_idx.reserve(N);
-        for (uint32_t i = 0; i < N; ++i) pid_to_idx[h.particle_id[i]] = i;
+        // Flat O(N) persistent particle_id -> current sorted index lookup (10x less RAM than unordered_map!)
+        uint32_t max_pid = 0;
+        for (uint32_t i = 0; i < N; ++i) {
+            if (h.particle_id[i] != INVALID_INDEX && h.particle_id[i] > max_pid) max_pid = h.particle_id[i];
+        }
+        std::vector<uint32_t> pid_to_idx;
+        if (max_pid < 64000000u) {
+            pid_to_idx.assign(max_pid + 1u, INVALID_INDEX);
+            for (uint32_t i = 0; i < N; ++i) {
+                if (h.particle_id[i] <= max_pid) pid_to_idx[h.particle_id[i]] = i;
+            }
+        }
+        auto find_pid = [&](uint32_t pid) -> uint32_t {
+            if (pid < pid_to_idx.size()) return pid_to_idx[pid];
+            return INVALID_INDEX;
+        };
+        auto has_intact_bond_idx = [&](uint32_t idx_a, uint32_t idx_b) -> bool {
+            const size_t base = static_cast<size_t>(idx_a) * K;
+            for (uint32_t b = 0; b < K; ++b) {
+                if (h.bond_partner[base + b] == idx_b && (h.bond_type_flags[base + b] & BFLAG_INTACT)) {
+                    return true;
+                }
+            }
+            return false;
+        };
 
-        std::unordered_set<uint64_t> intact_edges;
         struct ActiveBondSeg { uint32_t a, b; Float4 pa, pb; };
         std::vector<ActiveBondSeg> active_segs;
-        active_segs.reserve(static_cast<size_t>(N) * 4);
+        const bool collect_segs = thresh.check_bond_crossing;
+        const uint32_t seg_cap  = thresh.max_crossing_bonds;
+        if (collect_segs) {
+            active_segs.reserve(seg_cap > 0 ? seg_cap : static_cast<size_t>(N) * 4);
+        }
 
+        // Full 100% bond scan for length collapse / overstretch / NaN L0
         float min_lr = 1e9f, max_lr = 0.0f;
+        uint64_t bond_seen = 0;
+        const uint64_t est_bonds = static_cast<uint64_t>(N) * 4;
+        const uint64_t seg_stride = (seg_cap > 0 && est_bonds > seg_cap) ? (est_bonds / seg_cap) : 1ull;
+
         for (uint32_t i = 0; i < N; ++i) {
             const Float4 pi = h.pos_h[i];
             const size_t base = static_cast<size_t>(i) * K;
@@ -361,8 +394,11 @@ HealthReport HealthMonitor::check(const SoftMatterSolver& solver,
                     rep.overstretched_bonds++;
                 }
 
-                intact_edges.insert(edge_key(h.particle_id[i], h.particle_id[j]));
-                active_segs.push_back(ActiveBondSeg{i, j, pi, pj});
+                if (collect_segs && (bond_seen % seg_stride == 0) &&
+                    (seg_cap == 0 || active_segs.size() < seg_cap)) {
+                    active_segs.push_back(ActiveBondSeg{i, j, pi, pj});
+                }
+                bond_seen++;
             }
         }
         if (min_lr < 1e8f) {
@@ -376,23 +412,22 @@ HealthReport HealthMonitor::check(const SoftMatterSolver& solver,
         // 3a. Reference triad signed-volume check (detects BOTH solid volume collapse AND triad inversion!)
         float min_J = 1e9f;
         for (const auto& tri : ref_triads_) {
-            auto it0 = pid_to_idx.find(tri.pid0);
-            auto it1 = pid_to_idx.find(tri.pid1);
-            auto it2 = pid_to_idx.find(tri.pid2);
-            auto it3 = pid_to_idx.find(tri.pid3);
-            if (it0 == pid_to_idx.end() || it1 == pid_to_idx.end() ||
-                it2 == pid_to_idx.end() || it3 == pid_to_idx.end()) continue;
+            const uint32_t i0 = find_pid(tri.pid0);
+            const uint32_t i1 = find_pid(tri.pid1);
+            const uint32_t i2 = find_pid(tri.pid2);
+            const uint32_t i3 = find_pid(tri.pid3);
+            if (i0 == INVALID_INDEX || i1 == INVALID_INDEX ||
+                i2 == INVALID_INDEX || i3 == INVALID_INDEX) continue;
 
-            // Only evaluate triads whose 3 defining edges are all still intact (skip cleanly cut/fractured triads!)
-            if (intact_edges.find(edge_key(tri.pid0, tri.pid1)) == intact_edges.end() ||
-                intact_edges.find(edge_key(tri.pid0, tri.pid2)) == intact_edges.end() ||
-                intact_edges.find(edge_key(tri.pid0, tri.pid3)) == intact_edges.end()) continue;
+            if (!has_intact_bond_idx(i0, i1) ||
+                !has_intact_bond_idx(i0, i2) ||
+                !has_intact_bond_idx(i0, i3)) continue;
 
             rep.intact_ref_triads++;
-            const Float4 p0 = h.pos_h[it0->second];
-            const Float4 p1 = h.pos_h[it1->second];
-            const Float4 p2 = h.pos_h[it2->second];
-            const Float4 p3 = h.pos_h[it3->second];
+            const Float4 p0 = h.pos_h[i0];
+            const Float4 p1 = h.pos_h[i1];
+            const Float4 p2 = h.pos_h[i2];
+            const Float4 p3 = h.pos_h[i3];
             const float e1x = p1.x - p0.x, e1y = p1.y - p0.y, e1z = p1.z - p0.z;
             const float e2x = p2.x - p0.x, e2y = p2.y - p0.y, e2z = p2.z - p0.z;
             const float e3x = p3.x - p0.x, e3y = p3.y - p0.y, e3z = p3.z - p0.z;
@@ -458,17 +493,12 @@ HealthReport HealthMonitor::check(const SoftMatterSolver& solver,
                             for (uint32_t s2 : cell_bonds[cell]) {
                                 if (s2 <= s1) continue;
                                 const auto& b2 = active_segs[s2];
-                                // Skip bonds that share an endpoint (adjacent edges)
                                 if (b1.a == b2.a || b1.a == b2.b || b1.b == b2.a || b1.b == b2.b) continue;
-                                // Skip intentional crossed face-diagonals of the same lattice square
-                                // (4 endpoints mutually bonded by 4 edges in a plane!)
-                                const uint32_t pa1 = h.particle_id[b1.a], pb1 = h.particle_id[b1.b];
-                                const uint32_t pa2 = h.particle_id[b2.a], pb2 = h.particle_id[b2.b];
                                 const bool same_quad_diags =
-                                    intact_edges.count(edge_key(pa1, pa2)) &&
-                                    intact_edges.count(edge_key(pa1, pb2)) &&
-                                    intact_edges.count(edge_key(pb1, pa2)) &&
-                                    intact_edges.count(edge_key(pb1, pb2));
+                                    has_intact_bond_idx(b1.a, b2.a) &&
+                                    has_intact_bond_idx(b1.a, b2.b) &&
+                                    has_intact_bond_idx(b1.b, b2.a) &&
+                                    has_intact_bond_idx(b1.b, b2.b);
                                 if (same_quad_diags) continue;
 
                                 const float d2 = segment_segment_dist2(

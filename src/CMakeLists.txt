@@ -331,7 +331,10 @@ add_test(NAME sm_health_cpu COMMAND test_sm_health)
 add_executable(sm_demo_suite soft_matter/demos/sm_demo_suite.cpp)
 target_link_libraries(sm_demo_suite PRIVATE soft_matter_core)
 
-install(TARGETS soft_matter_core test_sm_parity test_sm_phase1 test_sm_phase2 test_sm_health sm_demo_suite
+add_executable(sm_large_scale_bench soft_matter/demos/sm_large_scale_bench.cpp)
+target_link_libraries(sm_large_scale_bench PRIVATE soft_matter_core)
+
+install(TARGETS soft_matter_core test_sm_parity test_sm_phase1 test_sm_phase2 test_sm_health sm_demo_suite sm_large_scale_bench
     RUNTIME DESTINATION bin
     ARCHIVE DESTINATION lib
 )

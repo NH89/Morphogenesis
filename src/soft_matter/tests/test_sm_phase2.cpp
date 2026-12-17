@@ -545,6 +545,228 @@ void test_active_behaviours(bool run_gpu) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Test 5: Peri-Tendon Local Hyper-Elastic Shear (Thesis Ch. 7, up to 1000% shear)
+// Stiff inner fibrous tendon sliding inside compliant SEBS peri-tendon gel lamina
+// anchored to fixed outer tendon sheath -> 1000% shear excursion + elastic recoil.
+// ---------------------------------------------------------------------------
+void test_peritendon_local_shear(bool run_gpu) {
+    std::printf("[Test 5] Peri-Tendon Local Hyper-Elastic Shear (1000%% Shear & Recoil)\n");
+
+    const float dx = 0.005f;
+    const float h  = 0.010f;
+    const float m  = 1000.0f * dx * dx * dx;
+    const int nx = 8, ny = 6, nz = 3; // iy=0,5 sheath; iy=1,4 SEBS peri-tendon; iy=2,3 tendon
+    const float t_gap = 2.0f * dx;    // 0.010 m rest thickness per peri-tendon side
+    const float target_excursion = 10.0f * t_gap; // 0.100 m => 1000% local shear strain!
+
+    MaterialPalette pal{};
+    // Mat 0: Outer tendon sheath (stiff fixed anchor)
+    pal.mats[0] = make_default_solid(1100.0f, 5.0e4f);
+    pal.mats[0].eos_stiffness = 2.0e3f;
+    pal.mats[0].viscosity     = 0.05f;
+    // Mat 1: Compliant SEBS hyper-elastic peri-tendon gel (Thesis Ch. 7)
+    pal.mats[1] = make_default_solid(1000.0f, 5.0e3f);
+    pal.mats[1].eos_stiffness   = 2.0e3f;
+    pal.mats[1].viscosity       = 0.02f;
+    pal.mats[1].hyperelastic_c1 = 0.25f;
+    // Mat 2: Stiff anisotropic fibrous inner tendon core
+    pal.mats[2] = make_default_solid(1120.0f, 1.0e5f);
+    pal.mats[2].eos_stiffness       = 2.0e3f;
+    pal.mats[2].viscosity           = 0.05f;
+    pal.mats[2].toe_strain          = 0.02f;
+    pal.mats[2].toe_stiffness_ratio = 0.20f;
+    pal.count = 3;
+
+    auto build_peritendon = [&](Backend b) {
+        SolverConfig cfg{};
+        cfg.backend = b;
+        cfg.max_particles = 256;
+        cfg.max_bonds_per_particle = 12;
+        cfg.feature_flags = FEAT_FLUID_SPH | FEAT_FIBROUS_SOLIDS;
+        cfg.domain_min = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+        cfg.domain_max = Float4{0.22f, 0.08f, 0.06f, 0.0f};
+        cfg.gravity    = Float4{0.0f, 0.0f, 0.0f, 0.0f};
+        cfg.smoothing_radius = h;
+
+        auto s = std::make_unique<SoftMatterSolver>();
+        s->init(cfg, pal);
+
+        auto idx3 = [&](int ix, int iy, int iz) -> uint32_t {
+            return static_cast<uint32_t>((iz * ny + iy) * nx + ix);
+        };
+        const float x0 = 0.02f, y0 = 0.025f, z0 = 0.025f;
+        for (int iz = 0; iz < nz; ++iz) {
+            for (int iy = 0; iy < ny; ++iy) {
+                for (int ix = 0; ix < nx; ++ix) {
+                    const bool is_sheath = (iy == 0 || iy == ny - 1);
+                    const bool is_tendon = (iy == 2 || iy == 3);
+                    const uint32_t mid = is_sheath ? 0u : (is_tendon ? 2u : 1u);
+                    const bool pull_end = is_tendon && (ix == nx - 1);
+                    const uint32_t fl = (is_sheath || pull_end) ? (PFLAG_ACTIVE | PFLAG_FIXED) : PFLAG_ACTIVE;
+                    s->add_particle(x0 + ix * dx, y0 + iy * dx, z0 + iz * dx,
+                                    0, 0, 0, m, h, mid, 1, mid, fl);
+                }
+            }
+        }
+
+        const float diag = dx * std::sqrt(2.0f);
+        for (int iz = 0; iz < nz; ++iz) {
+            for (int iy = 0; iy < ny; ++iy) {
+                for (int ix = 0; ix < nx; ++ix) {
+                    const uint32_t a = idx3(ix, iy, iz);
+                    const bool is_tendon = (iy == 2 || iy == 3);
+                    const bool is_gel    = (iy == 1 || iy == 4);
+                    // X bonds (stiff tendon J-curve fibres vs soft gel)
+                    if (ix + 1 < nx) {
+                        if (is_tendon) {
+                            s->add_symmetric_bond(a, idx3(ix + 1, iy, iz), dx, 600.0f, 5.0f, 0.15f, BOND_FIBRE_J_CURVE);
+                        } else if (is_gel) {
+                            s->add_symmetric_bond(a, idx3(ix + 1, iy, iz), dx, 2.0f, 20.0f, 0.015f, BOND_HYPERELASTIC_GEL);
+                        }
+                    }
+                    // Z bonds
+                    if (iz + 1 < nz) {
+                        if (is_tendon) {
+                            s->add_symmetric_bond(a, idx3(ix, iy, iz + 1), dx, 300.0f, 5.0f, 0.10f, BOND_ISOTROPIC_ELASTIC);
+                        } else if (is_gel) {
+                            s->add_symmetric_bond(a, idx3(ix, iy, iz + 1), dx, 2.0f, 20.0f, 0.015f, BOND_HYPERELASTIC_GEL);
+                        }
+                    }
+                    // Y bonds (peri-tendon shear columns & tendon cross-section)
+                    if (iy + 1 < ny) {
+                        const bool within_tendon = (iy == 2);
+                        if (within_tendon) {
+                            s->add_symmetric_bond(a, idx3(ix, iy + 1, iz), dx, 300.0f, 5.0f, 0.10f, BOND_ISOTROPIC_ELASTIC);
+                        } else {
+                            // Sheath <-> Gel or Gel <-> Tendon: hyper-elastic SEBS shear bonds
+                            s->add_symmetric_bond(a, idx3(ix, iy + 1, iz), dx, 2.0f, 20.0f, 0.015f, BOND_HYPERELASTIC_GEL);
+                        }
+                    }
+                    // Shear-stabilizing diagonals inside the stiff tendon core only (keeps gel shear bonds uncrossed)
+                    if (is_tendon) {
+                        if (ix + 1 < nx && iy == 2)
+                            s->add_symmetric_bond(a, idx3(ix + 1, iy + 1, iz), diag, 180.0f, 5.0f, 0.08f, BOND_ISOTROPIC_ELASTIC);
+                        if (ix + 1 < nx && iz + 1 < nz)
+                            s->add_symmetric_bond(a, idx3(ix + 1, iy, iz + 1), diag, 180.0f, 5.0f, 0.08f, BOND_ISOTROPIC_ELASTIC);
+                        if (iy == 2 && iz + 1 < nz)
+                            s->add_symmetric_bond(a, idx3(ix, iy + 1, iz + 1), diag, 180.0f, 5.0f, 0.08f, BOND_ISOTROPIC_ELASTIC);
+                    }
+                }
+            }
+        }
+        s->upload_to_device();
+        return s;
+    };
+
+    auto cpu = build_peritendon(Backend::CPU_REF);
+    std::unique_ptr<SoftMatterSolver> gpu;
+    if (run_gpu) gpu = build_peritendon(Backend::CUDA);
+
+    auto mean_x_mat = [](const SoftMatterSolver& s, uint32_t mat_id) {
+        double sum = 0.0; uint32_t cnt = 0;
+        for (uint32_t i = 0; i < s.active_count(); ++i) {
+            if (s.host().mat_body_flags[i].x == mat_id) {
+                sum += s.host().pos_h[i].x;
+                cnt++;
+            }
+        }
+        return cnt ? static_cast<float>(sum / cnt) : 0.0f;
+    };
+
+    const float x_tendon_0 = mean_x_mat(*cpu, 2u);
+    const float x_gel_0    = mean_x_mat(*cpu, 1u);
+
+    HealthMonitor mon;
+    mon.capture_reference(*cpu, dx);
+    HealthThresholds th{};
+    // Under 1000% simple shear (84.3 deg tilt), parallel strands pack to ~0.099*dx (and ~0.045*dx at free edge);
+    // 0.02*dx catches true topological crossings (d -> 0) without false-triggering on extreme laminar shear.
+    th.bond_crossing_ratio = 0.02f;
+
+    const float dt = 1.0e-4f;
+    const int pull_chunks   = 100; // 100 * 10 = 1000 steps = 0.10 s smooth excursion
+    const int chunk_substeps = 10;
+    const float pull_x_end_0 = 0.02f + (nx - 1) * dx;
+
+    auto advance_pull_end = [&](SoftMatterSolver& s, float x_target, float vx_target, bool release) {
+        if (s.backend() == Backend::CUDA) s.download_to_host();
+        for (uint32_t i = 0; i < s.active_count(); ++i) {
+            auto& mbf = s.host().mat_body_flags[i];
+            if (mbf.x == 2u && (mbf.w & PFLAG_FIXED)) {
+                if (release) {
+                    mbf.w &= ~PFLAG_FIXED;
+                } else {
+                    s.set_particle_fixed_pos(i, x_target, s.host().pos_h[i].y, s.host().pos_h[i].z,
+                                             vx_target, 0.0f, 0.0f);
+                }
+            }
+        }
+        if (s.backend() == Backend::CUDA) s.upload_to_device();
+    };
+
+    // Phase A: Smooth cosine loading ramp to 1000% local shear strain
+    for (int c = 1; c <= pull_chunks; ++c) {
+        const float u = static_cast<float>(c) / static_cast<float>(pull_chunks);
+        const float disp = target_excursion * 0.5f * (1.0f - std::cos(3.14159265f * u));
+        const float v_x  = target_excursion * 0.5f * (3.14159265f / (pull_chunks * chunk_substeps * dt))
+                         * std::sin(3.14159265f * u);
+        advance_pull_end(*cpu, pull_x_end_0 + disp, v_x, false);
+        if (gpu) advance_pull_end(*gpu, pull_x_end_0 + disp, v_x, false);
+        for (int k = 0; k < chunk_substeps; ++k) {
+            cpu->step(dt);
+            if (gpu) gpu->step(dt);
+        }
+    }
+    // Hold briefly (20 ms) to settle at peak 1000% shear
+    advance_pull_end(*cpu, pull_x_end_0 + target_excursion, 0.0f, false);
+    if (gpu) advance_pull_end(*gpu, pull_x_end_0 + target_excursion, 0.0f, false);
+    for (int k = 0; k < 200; ++k) {
+        cpu->step(dt);
+        if (gpu) gpu->step(dt);
+    }
+    if (gpu) gpu->download_to_host();
+
+    const float dx_tendon_peak = mean_x_mat(*cpu, 2u) - x_tendon_0;
+    const float dx_gel_peak    = mean_x_mat(*cpu, 1u) - x_gel_0;
+    const float shear_strain_pct = 100.0f * dx_tendon_peak / t_gap;
+    const float gel_mid_ratio    = dx_gel_peak / sm_max(dx_tendon_peak, 1e-6f);
+
+    const HealthReport hr_peak = mon.check(*cpu, dt, th);
+    std::printf("    Peri-tendon peak: excursion=%.4f m (local shear=%.0f%%), mid-gel ratio=%.2f\n",
+                dx_tendon_peak, shear_strain_pct, gel_mid_ratio);
+    std::printf("    Peri-tendon peak health: %s\n", hr_peak.summary().c_str());
+    CHECK(shear_strain_pct > 950.0f, "Peri-tendon achieves >= 950% local hyper-elastic shear strain");
+    CHECK(gel_mid_ratio > 0.42f && gel_mid_ratio < 0.58f,
+          "Mid-lamina peri-tendon gel equilibrates near 50% of tendon excursion (linear simple shear)");
+    CHECK(hr_peak.healthy() && hr_peak.inverted_triads == 0 && hr_peak.crossed_bond_pairs == 0,
+          "Peri-tendon at 1000% local shear passes all instability, volume & bond-tangling checks");
+
+    if (gpu) {
+        ParityReport rep = compare_parity(cpu->host(), gpu->host(), 5e-4f, 1e-4f);
+        std::printf("    Peri-tendon peak parity: pos_rel=%.2e (abs=%.2e), vel_rel=%.2e (abs=%.2e)\n",
+                    rep.max_pos_rel_err, rep.max_pos_abs_err, rep.max_vel_rel_err, rep.max_vel_abs_err);
+        CHECK(rep.passed, "Peri-tendon 1000% shear CPU vs CUDA parity");
+    }
+
+    // Phase B: Release tendon pull end -> verify full elastic recoil back toward rest!
+    advance_pull_end(*cpu, 0.0f, 0.0f, true);
+    if (gpu) advance_pull_end(*gpu, 0.0f, 0.0f, true);
+    for (int k = 0; k < 2000; ++k) {
+        cpu->step(dt);
+        if (gpu) gpu->step(dt);
+    }
+    if (gpu) gpu->download_to_host();
+
+    const float dx_tendon_recoil = std::fabs(mean_x_mat(*cpu, 2u) - x_tendon_0);
+    const float residual_pct = 100.0f * dx_tendon_recoil / target_excursion;
+    const HealthReport hr_recoil = mon.check(*cpu, dt, th);
+    std::printf("    Peri-tendon recoil: residual=%.4f m (%.1f%% of peak), health=%s\n",
+                dx_tendon_recoil, residual_pct, hr_recoil.summary().c_str());
+    CHECK(residual_pct < 8.0f, "Peri-tendon SEBS gel recoils inner tendon elastically back to rest (< 8% residual)");
+    CHECK(hr_recoil.healthy(), "Peri-tendon after recoil passes all health checks");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -557,6 +779,7 @@ int main(int argc, char** argv) {
     test_permanent_deformation(run_gpu);
     test_phase_changes(run_gpu);
     test_active_behaviours(run_gpu);
+    test_peritendon_local_shear(run_gpu);
 
     if (g_failures == 0) {
         std::printf("\nALL PHASE 2 BENCHMARKS PASSED.\n");
